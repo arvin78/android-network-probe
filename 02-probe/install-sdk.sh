@@ -3,17 +3,70 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out
 report="out/sdk-install-receipt.txt"
-: > "$report"
-trap 'rc=$?; printf "SDK_SCRIPT_EXIT=%s\n" "$rc" >> "$report"' EXIT
-run_logged() {
-  local stage="$1" rc=0
-  shift
-  set +e
-  "$@" 2>&1 | bash host-network.sh --sanitize | tail -n 160 >> "$report"
-  rc=${PIPESTATUS[0]}
-  set -e
-  printf '%s_EXIT=%s\n' "$stage" "$rc" >> "$report"
+if [[ "${1:-}" == "--append-receipt" ]]; then
+  touch "$report"
+else
+  : > "$report"
+fi
+record() {
+  printf '%s\n' "$@" >> "$report" || {
+    printf 'SDK_LOG_CAPTURE_FAILED: receipt write failed\n%s\n' "$@" >&2
+    return 1
+  }
+}
+trap 'rc=$?; record "SDK_SCRIPT_EXIT=$rc" || { if (( rc == 0 )); then exit 1; fi; }' EXIT
+
+# Drain the remaining input even if a log consumer fails, so a diagnostic failure
+# cannot manufacture SIGPIPE on the SDK command or on the sanitizer.
+drain_on_failure() {
+  local rc=0
+  "$@" || rc=$?
+  if (( rc != 0 )); then cat >/dev/null || true; fi
   return "$rc"
+}
+
+# Snapshot PIPESTATUS immediately; even a successful last command does not prove capture worked.
+run_logged() {
+  local stage="$1" feeder_rc=0
+  local -a p
+  shift
+  if [[ "$stage" == SDK_LICENSES ]]; then
+    yes | "$@" 2>&1 | drain_on_failure bash host-network.sh --sanitize | drain_on_failure tail -n 160 >> "$report"
+    p=("${PIPESTATUS[@]}")
+    feeder_rc="${p[0]}"
+    p=("${p[@]:1}")
+  else
+    "$@" 2>&1 | drain_on_failure bash host-network.sh --sanitize | drain_on_failure tail -n 160 >> "$report"
+    p=("${PIPESTATUS[@]}")
+  fi
+  command_rc="${p[0]}"
+  capture_rc=0
+  if [[ "$stage" == SDK_LICENSES ]]; then
+    record "SDK_LICENSES_YES_EXIT=$feeder_rc" || capture_rc=1
+    # yes normally stops at SIGPIPE when sdkmanager closes its input.
+    if (( feeder_rc != 0 && feeder_rc != 141 )); then capture_rc="$feeder_rc"; fi
+  fi
+  record "${stage}_EXIT=$command_rc" "${stage}_SANITIZER_EXIT=${p[1]}" "${stage}_TAIL_EXIT=${p[2]}" || capture_rc=1
+  if (( p[1] != 0 )); then capture_rc="${p[1]}"; elif (( p[2] != 0 )); then capture_rc="${p[2]}"; fi
+  if (( capture_rc != 0 )); then
+    record "SDK_DIAGNOSTIC_REASON=SDK_LOG_CAPTURE_FAILED" "SDK_LOG_CAPTURE_STAGE=$stage" || true
+  fi
+  if (( command_rc != 0 )); then return "$command_rc"; fi
+  return "$capture_rc"
+}
+
+fail() {
+  local reason="$1" rc="$2"
+  record "SDK_FAILURE_REASON=$reason" "SDK_PRIMARY_EXIT=$rc" || true
+  exit "$rc"
+}
+
+run_sdk_stage() {
+  local stage="$1" failure_reason="$2" rc
+  shift 2
+  if run_logged "$stage" "$@"; then return 0; else rc=$?; fi
+  if (( command_rc != 0 )); then fail "$failure_reason" "$command_rc"; fi
+  fail SDK_LOG_CAPTURE_FAILED "$rc"
 }
 
 sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -29,28 +82,76 @@ if [[ -z "$sdkmanager_bin" ]]; then
   done
 fi
 if [[ -z "$sdkmanager_bin" || ! -x "$sdkmanager_bin" ]]; then
-  echo "SDKMANAGER_NOT_FOUND" | tee -a "$report" >&2
-  exit 2
+  record SDKMANAGER_NOT_FOUND || true
+  fail SDKMANAGER_NOT_FOUND 2
 fi
 
-mkdir -p "$(dirname "$0")/out"
-set +e
-yes | "$sdkmanager_bin" --sdk_root="$sdk" --licenses 2>&1 | bash host-network.sh --sanitize | tail -n 160 >> "$report"
-license_rc=${PIPESTATUS[1]}
-set -e
-printf 'SDK_LICENSES_EXIT=%s\n' "$license_rc" >> "$report"
-if [[ "$license_rc" -ne 0 ]]; then
-  echo "SDK_LICENSE_ACCEPTANCE_FAILED" >&2
-  exit "$license_rc"
-fi
-
-run_logged SDK_INSTALL "$sdkmanager_bin" --sdk_root="$sdk" --install \
+run_sdk_stage SDK_LICENSES SDK_LICENSE_ACCEPTANCE_FAILED "$sdkmanager_bin" --sdk_root="$sdk" --licenses
+run_sdk_stage SDK_INSTALL SDK_INSTALL_FAILED "$sdkmanager_bin" --sdk_root="$sdk" --install \
   "platform-tools" \
   "platforms;android-35" \
   "build-tools;35.0.0" \
   "emulator" \
   "system-images;android-33;default;x86_64"
+run_sdk_stage SDK_LIST SDK_LIST_FAILED "$sdkmanager_bin" --sdk_root="$sdk" --list_installed
 
-run_logged SDK_LIST "$sdkmanager_bin" --sdk_root="$sdk" --list_installed
-run_logged EMULATOR_VERSION "$sdk/emulator/emulator" -version
-echo "SDK_INSTALL_OK" | tee -a "$report"
+# Always check both trusted SDK binaries after version check, even if the launcher reports success.
+version_capture_rc=0
+if run_logged EMULATOR_VERSION "$sdk/emulator/emulator" -version; then :; else version_capture_rc="$capture_rc"; fi
+version_rc="$command_rc"
+missing=0
+target_missing=0
+ldd_failure_rc=0
+diagnostic_capture_rc="$version_capture_rc"
+not_found='^[[:space:]]*([[:alnum:].+_-]+)[[:space:]]+=>[[:space:]]+not[[:space:]]+found([[:space:]]|$)'
+for role in LAUNCHER QEMU; do
+  case "$role" in
+    LAUNCHER) rel=emulator/emulator ;;
+    QEMU) rel=emulator/qemu/linux-x86_64/qemu-system-x86_64 ;;
+  esac
+  target="$sdk/$rel"
+  if [[ ! -f "$target" || ! -x "$target" ]]; then
+    record "EMULATOR_LDD_TARGET_UNAVAILABLE=$rel" "EMULATOR_LDD_${role}_TARGET_EXIT=2" \
+      "SDK_DIAGNOSTIC_REASON=SDK_EMULATOR_BINARY_MISSING_OR_NOT_EXECUTABLE" || diagnostic_capture_rc=1
+    target_missing=1
+    continue
+  fi
+  ldd_rc=0
+  ldd_output="$(LC_ALL=C ldd "$target" 2>&1)" || ldd_rc=$?
+  record "EMULATOR_LDD_TARGET=$rel" "EMULATOR_LDD_EXIT=$ldd_rc" "EMULATOR_LDD_${role}_EXIT=$ldd_rc" || diagnostic_capture_rc=1
+  if (( ldd_rc != 0 )); then
+    record "SDK_DIAGNOSTIC_REASON=SDK_EMULATOR_LDD_FAILED" || diagnostic_capture_rc=1
+    if (( ldd_failure_rc == 0 )); then ldd_failure_rc="$ldd_rc"; fi
+  fi
+  if run_logged "EMULATOR_LDD_${role}_LOG" printf '%s\n' "$ldd_output"; then :; else
+    diagnostic_capture_rc=$?
+    record "SDK_DIAGNOSTIC_REASON=SDK_LOG_CAPTURE_FAILED" "SDK_LDD_LOG_CAPTURE_TARGET=$rel" || true
+  fi
+  # Even if the sanitized output could not be saved, keep safe, validated library names and their target.
+  unset seen
+  declare -A seen=()
+  while IFS= read -r line; do
+    if [[ "$line" =~ $not_found ]]; then
+      library="${BASH_REMATCH[1]}"
+      if [[ ! "${seen[$library]+listed}" ]]; then
+        seen["$library"]=1
+        record "EMULATOR_LDD_MISSING=$library" "EMULATOR_LDD_MISSING_DETAIL=$rel|$library|ldd_exit=$ldd_rc" || diagnostic_capture_rc=1
+      fi
+      missing=1
+    fi
+  done <<< "$ldd_output"
+done
+
+if (( missing )); then record "SDK_DIAGNOSTIC_REASON=SDK_EMULATOR_SHARED_LIBRARIES_MISSING" || diagnostic_capture_rc=1; fi
+if (( version_rc != 0 )); then
+  record "SDK_DIAGNOSTIC_REASON=SDK_EMULATOR_VERSION_FAILED" || diagnostic_capture_rc=1
+  if (( missing )); then fail SDK_EMULATOR_SHARED_LIBRARIES_MISSING "$version_rc"; fi
+  if (( target_missing )); then fail SDK_EMULATOR_BINARY_MISSING_OR_NOT_EXECUTABLE "$version_rc"; fi
+  fail SDK_EMULATOR_VERSION_FAILED "$version_rc"
+fi
+if (( diagnostic_capture_rc != 0 )); then fail SDK_LOG_CAPTURE_FAILED "$diagnostic_capture_rc"; fi
+if (( target_missing )); then fail SDK_EMULATOR_BINARY_MISSING_OR_NOT_EXECUTABLE 2; fi
+if (( missing )); then fail SDK_EMULATOR_SHARED_LIBRARIES_MISSING 1; fi
+if (( ldd_failure_rc != 0 )); then fail SDK_EMULATOR_LDD_FAILED "$ldd_failure_rc"; fi
+record "SDK_INSTALL_OK" || fail SDK_LOG_CAPTURE_FAILED 1
+printf '%s\n' SDK_INSTALL_OK

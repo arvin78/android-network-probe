@@ -647,6 +647,216 @@ def evidence_cases(source):
             print("PASS evidence fixture "+name+" -> "+excerpt+"; credentials redacted")
 
 
+def sdk_dependency_cases(source):
+    sdk_step = workflow_step(source, "Install Android SDK API 35, Build Tools 35.0.0 and API 33 system image")
+    collector = workflow_step(source, "Collect diagnostics even after failed steps")
+    sdk_script = (ROOT/"install-sdk.sh").read_text()
+    assert sdk_step.index("apt-get -o APT::Update::Error-Mode=any update") < sdk_step.index("apt-get install -y --no-install-recommends libpulse0") < sdk_step.index('readlink -e -- "$pulse_path"') < sdk_step.index("ldconfig -p") < sdk_step.index("bash install-sdk.sh --append-receipt")
+    assert sdk_script.index("run_sdk_stage SDK_INSTALL") < sdk_script.index("run_logged EMULATOR_VERSION") < sdk_script.index("LC_ALL=C ldd")
+    assert re.search(r"id: diagnostics\n\s+if: always\(\)", source)
+    assert re.search(r"id: emergency\n\s+if: always\(\) &&", source)
+    assert "if: always() && (steps.diagnostics.outcome == 'success' || steps.emergency.outcome == 'success')" in source
+    print("PASS SDK fixture static dependency order and failure-safe collector")
+    stages = ("source","offline","host","sdk","kvm","boot","build","probe")
+    base_order = ["APT_UPDATE","APT_INSTALL","LIBPULSE_FILE","LDCONFIG","CACHE_LINK",
+                  "SDK_LICENSES","SDK_INSTALL","SDK_LIST","EMULATOR_VERSION"]
+    ldd_order = base_order + ["LDD_LAUNCHER","LDD_QEMU"]
+    cases = (
+        ("success", 0, None, ldd_order, "EMULATOR_VERSION_EXIT=0"),
+        ("qemu_missing_dep", 1, "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", ldd_order, "EMULATOR_VERSION_EXIT=0"),
+        ("launcher_missing_dep", 1, "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", ldd_order, "EMULATOR_VERSION_EXIT=0"),
+        ("ldd_failed_alone", 17, "SDK_EMULATOR_LDD_FAILED", ldd_order, "EMULATOR_LDD_QEMU_EXIT=17"),
+        ("qemu_absent", 2, "SDK_EMULATOR_BINARY_MISSING_OR_NOT_EXECUTABLE", ldd_order[:-1], "EMULATOR_LDD_QEMU_TARGET_EXIT=2"),
+        ("launcher_absent", 127, "SDK_EMULATOR_BINARY_MISSING_OR_NOT_EXECUTABLE", base_order[:-1]+["LDD_QEMU"], "EMULATOR_LDD_LAUNCHER_TARGET_EXIT=2"),
+        ("license_sanitizer", 73, "SDK_LOG_CAPTURE_FAILED", base_order[:6], "SDK_LICENSES_SANITIZER_EXIT=73"),
+        ("install_sanitizer", 73, "SDK_LOG_CAPTURE_FAILED", base_order[:7], "SDK_INSTALL_SANITIZER_EXIT=73"),
+        ("install_tail", 74, "SDK_LOG_CAPTURE_FAILED", base_order[:7], "SDK_INSTALL_TAIL_EXIT=74"),
+        ("ldd_sanitizer", 73, "SDK_LOG_CAPTURE_FAILED", ldd_order, "EMULATOR_LDD_QEMU_LOG_SANITIZER_EXIT=73"),
+        ("ldd_tail", 74, "SDK_LOG_CAPTURE_FAILED", ldd_order, "EMULATOR_LDD_QEMU_LOG_TAIL_EXIT=74"),
+        ("install_command_failure", 43, "SDK_INSTALL_FAILED", base_order[:7], "SDK_INSTALL_EXIT=43"),
+        ("install_and_sanitizer_failure", 43, "SDK_INSTALL_FAILED", base_order[:7], "SDK_INSTALL_SANITIZER_EXIT=73"),
+        ("license_command_failure", 44, "SDK_LICENSE_ACCEPTANCE_FAILED", base_order[:6], "SDK_LICENSES_EXIT=44"),
+        ("list_command_failure", 45, "SDK_LIST_FAILED", base_order[:8], "SDK_LIST_EXIT=45"),
+        ("sdkmanager_absent", 2, "SDKMANAGER_NOT_FOUND", base_order[:5], "SDKMANAGER_NOT_FOUND"),
+        ("wrong_cache_target", 1, "SDK_LIBPULSE_NOT_REGISTERED", base_order[:5], "SDK_LIBPULSE_CACHE_EXIT=1"),
+        ("unregistered", 1, "SDK_LIBPULSE_NOT_REGISTERED", base_order[:4], "SDK_LIBPULSE_CACHE_EXIT=1"),
+        ("ldconfig_failure", 19, "SDK_LDCONFIG_FAILED", base_order[:4], "SDK_LDCONFIG_EXIT=19"),
+        ("missing_file", 1, "SDK_LIBPULSE_FILE_NOT_FOUND", base_order[:3], "SDK_LIBPULSE_FILE_EXIT=1"),
+        ("file_not_readable", 1, "SDK_LIBPULSE_FILE_NOT_READABLE", base_order[:3], "SDK_LIBPULSE_FILE_EXIT=1"),
+        ("apt_update_failure", 97, "SDK_APT_UPDATE_FAILED", base_order[:1], "SDK_APT_UPDATE_EXIT=97"),
+        ("apt_install_failure", 100, "SDK_APT_INSTALL_LIBPULSE0_FAILED", base_order[:2], "SDK_APT_INSTALL_LIBPULSE0_EXIT=100"),
+        ("missing_other_libs", 127, "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", base_order+["LDD_LAUNCHER","LDD_QEMU"], "EMULATOR_VERSION_EXIT=127"),
+        ("ldd_does_not_find_problem", 23, "SDK_EMULATOR_VERSION_FAILED", base_order+["LDD_LAUNCHER","LDD_QEMU"], "EMULATOR_VERSION_EXIT=23"),
+    )
+    for name, rc, cause, order, marker in cases:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            folder = root/"probe"
+            folder.mkdir()
+            for script in ("host-network.sh", "install-sdk.sh"):
+                shutil.copyfile(ROOT/script,folder/script)
+            sdk=root/"sdk"
+            bin=root/"bin"
+            bin.mkdir()
+            stub_pulse=root/"libpulse-installed"
+            stub_pulse.touch()
+            def stub(path, body):
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_text("#!/bin/sh\nset -eu\n"+textwrap.dedent(body))
+                path.chmod(0o755)
+            stub(bin/"sudo", 'exec "$@"\n')
+            stub(bin/"apt-get", """
+                case "$*" in
+                  '-o APT::Update::Error-Mode=any update')
+                    echo APT_UPDATE >> "$TRACE"
+                    if [ "$CASE" = apt_update_failure ]; then echo fixture-apt-update-error >&2; exit 97; fi ;;
+                  'install -y --no-install-recommends libpulse0')
+                    echo APT_INSTALL >> "$TRACE"
+                    if [ "$CASE" = apt_install_failure ]; then echo fixture-apt-install-error >&2; exit 100; fi ;;
+                  *) exit 99 ;;
+                esac
+                """)
+            stub(bin/"readlink", """
+                case "$3" in
+                  /usr/lib/x86_64-linux-gnu/libpulse.so.0)
+                    echo LIBPULSE_FILE >> "$TRACE"
+                    if [ "$CASE" = missing_file ]; then exit 1; fi
+                    if [ "$CASE" = file_not_readable ]; then echo "$STUB_PULSE.nonexistent"; exit; fi ;;
+                  /lib/x86_64-linux-gnu/libpulse.so.0)
+                    echo CACHE_LINK >> "$TRACE"
+                    if [ "$CASE" = wrong_cache_target ]; then echo "$STUB_PULSE.other"; exit; fi ;;
+                  *) exit 98 ;;
+                esac
+                echo "$STUB_PULSE"
+                """)
+            stub(bin/"ldconfig", '''
+                [ "$*" = "-p" ]
+                echo LDCONFIG >> "$TRACE"
+                if [ "$CASE" = ldconfig_failure ]; then echo fixture-ldconfig-error >&2; exit 19; fi
+                if [ "$CASE" = unregistered ]; then
+                  echo "libpulse.so.0.bad (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse.so.0"
+                else
+                  echo "libpulse.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse.so.0"
+                fi
+                ''')
+            if name!="sdkmanager_absent":
+                stub(sdk/"cmdline-tools/latest/bin/sdkmanager", '''
+                    case "$2" in
+                      --licenses)
+                        echo SDK_LICENSES >> "$TRACE"; echo fixture-licenses
+                        if [ "$CASE" = license_command_failure ]; then exit 44; fi ;;
+                      --install)
+                        echo SDK_INSTALL >> "$TRACE"; echo fixture-install
+                        case "$CASE" in
+                          install_sanitizer|install_and_sanitizer_failure)
+                            head -c 262144 /dev/zero | tr '\\000' x; printf '\\n' ;;
+                        esac
+                        case "$CASE" in install_command_failure|install_and_sanitizer_failure) exit 43 ;; esac ;;
+                      --list_installed)
+                        echo SDK_LIST >> "$TRACE"; echo fixture-list
+                        if [ "$CASE" = list_command_failure ]; then exit 45; fi ;;
+                      *) exit 98 ;;
+                    esac
+                    ''')
+            if name!="launcher_absent":
+                stub(sdk/"emulator/emulator", '''
+                    [ "$*" = "-version" ]
+                    echo EMULATOR_VERSION >> "$TRACE"
+                    if [ "$CASE" = missing_other_libs ]; then echo fixture-emulator-loader-error >&2; exit 127; fi
+                    if [ "$CASE" = ldd_does_not_find_problem ]; then exit 23; fi
+                    ''')
+            if name!="qemu_absent":
+                stub(sdk/"emulator/qemu/linux-x86_64/qemu-system-x86_64", "exit 98\n")
+            stub(bin/"ldd", '''
+                case "$1" in
+                  */emulator)
+                    echo LDD_LAUNCHER >> "$TRACE"
+                    echo "libc.so.6 => /fixture/libc.so.6"
+                    if [ "$CASE" = launcher_missing_dep ]; then echo "libfixture.so.5 => not found"; fi ;;
+                  */qemu-system-x86_64)
+                    echo LDD_QEMU >> "$TRACE"
+                    echo fixture-ldd-qemu
+                    case "$CASE" in
+                      missing_other_libs) printf '%s\n' "libother.so.2 => not found" "libextra.so.7 => not found" ;;
+                      qemu_missing_dep) echo "libfixture.so.5 => not found" ;;
+                      ldd_failed_alone|ldd_does_not_find_problem) echo fixture-ldd-error >&2; exit 17 ;;
+                    esac ;;
+                  *) exit 98 ;;
+                esac
+                ''')
+            (folder/"host-network.sh").rename(folder/"real-sanitizer.sh")
+            stub(folder/"host-network.sh", '''
+                IFS= read -r line || true
+                case "$CASE:$line" in
+                  license_sanitizer:fixture-licenses|install_sanitizer:fixture-install|install_and_sanitizer_failure:fixture-install|ldd_sanitizer:fixture-ldd-qemu) exit 73 ;;
+                esac
+                { if [ -n "$line" ]; then printf '%s\n' "$line"; fi; cat; } | bash real-sanitizer.sh "$@"
+                ''')
+            stub(bin/"tail", '''
+                IFS= read -r line || true
+                case "$CASE:$line" in
+                  install_tail:fixture-install|ldd_tail:fixture-ldd-qemu) exit 74 ;;
+                esac
+                { if [ -n "$line" ]; then printf '%s\n' "$line"; fi; cat; } | /usr/bin/tail "$@"
+                ''')
+            trace=root/"commands.txt"
+            env=dict(os.environ,PATH=str(bin)+":/usr/bin:/bin",CASE=name,TRACE=str(trace),
+                     STUB_PULSE=str(stub_pulse),ANDROID_HOME=str(sdk),GITHUB_PATH=str(root/"actions-path"),
+                     GITHUB_WORKSPACE=td,RUNNER_TEMP=td,GITHUB_RUN_ID="123",GITHUB_RUN_ATTEMPT="1")
+            cmd=["bash","-e","-o","pipefail","-c"]
+            attempt=subprocess.run([*cmd,sdk_step],env=env,capture_output=True,text=True,timeout=20)
+            raw=(folder/"out/sdk-install-receipt.txt").read_text()
+            assert attempt.returncode==rc and f"SDK_STEP_EXIT={rc}" in raw and marker in raw, (name,attempt,raw)
+            assert trace.read_text().splitlines()==order, (name,trace.read_text())
+            if not rc:
+                assert "SDK_INSTALL_OK" in raw and "SDK_LIBPULSE_CACHE_PATH=/lib/x86_64-linux-gnu/libpulse.so.0" in raw
+                assert "SDK_LICENSES_YES_EXIT=141" in raw
+                for stage in ("SDK_LICENSES","SDK_INSTALL","SDK_LIST","EMULATOR_VERSION","EMULATOR_LDD_LAUNCHER_LOG","EMULATOR_LDD_QEMU_LOG"):
+                    for status in ("EXIT","SANITIZER_EXIT","TAIL_EXIT"):
+                        assert f"{stage}_{status}=0" in raw
+                assert "EMULATOR_LDD_LAUNCHER_EXIT=0" in raw and "EMULATOR_LDD_QEMU_EXIT=0" in raw
+            else:
+                assert f"SDK_FAILURE_REASON={cause}" in raw
+                outcomes={stage:{"outcome":"success" if i<3 else "failure" if i==3 else "skipped"}
+                          for i,stage in enumerate(stages)}
+                env["PROBE_STEP_RESULTS"]=json.dumps(outcomes)
+                collected=subprocess.run([*cmd,collector],env=env,capture_output=True,text=True,timeout=20)
+                assert collected.returncode==0,(name,collected.stderr)
+                out=folder/"artifact"
+                summary=json.loads((out/"job-summary.json").read_text())
+                manifest=json.loads((out/"artifact-manifest.json").read_text())
+                assert summary["reason"]==manifest["stop_reason"]==cause and summary["sdk_exit_code"]==rc
+                assert len(manifest["files"])==24 and (out/"sdk-install-receipt.txt").read_text()==raw
+                assert "SDK_INSTALL_OK" not in raw and "SDK_INSTALL_OK" not in attempt.stdout
+                assert summary["sdk_exit_codes"]["SDK_STEP_EXIT"]==rc
+                for file in manifest["files"]:
+                    if file["name"]!="artifact-manifest.json":
+                        assert hashlib.sha256((out/file["name"]).read_bytes()).hexdigest()==file["sha256"]
+                if "SANITIZER_EXIT" in marker or "TAIL_EXIT" in marker:
+                    assert "SDK_LOG_CAPTURE_FAILED" in summary["sdk_diagnostic_reasons"]
+                    code, value = marker.split("=")
+                    assert summary["sdk_exit_codes"][code]==int(value)
+                    assert summary["sdk_exit_codes"][code.rsplit("_",2)[0]+"_EXIT"]==(43 if name=="install_and_sanitizer_failure" else 0)
+                if name in {"qemu_missing_dep","launcher_missing_dep","missing_other_libs"}:
+                    paths={x["target"] for x in summary["sdk_missing_libraries"]}
+                    assert paths==({"emulator/emulator"} if name=="launcher_missing_dep" else
+                                   {"emulator/qemu/linux-x86_64/qemu-system-x86_64"})
+                    assert {x["library"] for x in summary["sdk_missing_libraries"]}==(
+                        {"libfixture.so.5"} if name!="missing_other_libs" else {"libother.so.2","libextra.so.7"})
+                    assert all(x["ldd_exit_code"]==0 for x in summary["sdk_missing_libraries"])
+                if name in {"ldd_failed_alone","ldd_does_not_find_problem"}:
+                    assert summary["sdk_missing_libraries"]==[]
+                    assert summary["sdk_exit_codes"]["EMULATOR_LDD_QEMU_EXIT"]==17
+                    assert "SDK_EMULATOR_LDD_FAILED" in summary["sdk_diagnostic_reasons"]
+                assert next(x for x in manifest["files"] if x["name"]=="sdk-install-receipt.txt")["status"]=="PRESENT"
+            if name=="missing_other_libs":
+                assert re.findall(r"^EMULATOR_LDD_MISSING=(.+)$",raw,re.M)==["libother.so.2","libextra.so.7"]
+                assert "EMULATOR_LDD_EXIT=0" in raw
+            if name=="ldd_does_not_find_problem":
+                assert "EMULATOR_LDD_EXIT=17" in raw and "EMULATOR_LDD_MISSING=" not in raw
+            print(f"PASS SDK fixture {name} -> exit {rc}; {cause or 'SDK_INSTALL_OK'}; {marker}")
+
+
 if __name__ == "__main__":
     run_verifier_cases()
     run_harness_cases()
@@ -656,3 +866,4 @@ if __name__ == "__main__":
     workflow = path.read_text(encoding="utf-8")
     emergency_cases(workflow)
     evidence_cases(workflow)
+    sdk_dependency_cases(workflow)

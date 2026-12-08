@@ -79,7 +79,87 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/probe"
-          bash install-sdk.sh
+          mkdir -p out
+          report=out/sdk-install-receipt.txt
+          : > "$report"
+          trap 'rc=$?; printf "SDK_STEP_EXIT=%s\n" "$rc" >> "$report"' EXIT
+
+          dependency_fail() {
+            printf 'SDK_FAILURE_REASON=%s\n' "$1" | tee -a "$report" >&2
+            exit "$2"
+          }
+          drain_on_failure() {
+            local rc=0
+            "$@" || rc=$?
+            if (( rc != 0 )); then cat >/dev/null || true; fi
+            return "$rc"
+          }
+          dependency_command() {
+            local stage="$1" rc
+            shift
+            local -a pipeline_rc
+            set +e
+            "$@" 2>&1 | drain_on_failure bash host-network.sh --sanitize | drain_on_failure tail -n 160 >> "$report"
+            pipeline_rc=("${PIPESTATUS[@]}")
+            set -e
+            rc="${pipeline_rc[0]}"
+            printf '%s_EXIT=%s\n%s_SANITIZER_EXIT=%s\n%s_TAIL_EXIT=%s\n' \
+              "$stage" "$rc" "$stage" "${pipeline_rc[1]}" "$stage" "${pipeline_rc[2]}" >> "$report"
+            if (( pipeline_rc[1] != 0 || pipeline_rc[2] != 0 )); then
+              printf 'SDK_DIAGNOSTIC_REASON=SDK_DEPENDENCY_LOG_FAILED\n' >> "$report"
+            fi
+            if (( rc != 0 )); then dependency_fail "${stage}_FAILED" "$rc"; fi
+            if (( pipeline_rc[1] != 0 || pipeline_rc[2] != 0 )); then
+              if (( pipeline_rc[1] != 0 )); then dependency_fail SDK_DEPENDENCY_LOG_FAILED "${pipeline_rc[1]}"; fi
+              dependency_fail SDK_DEPENDENCY_LOG_FAILED "${pipeline_rc[2]}"
+            fi
+          }
+
+          dependency_command SDK_APT_UPDATE sudo apt-get -o APT::Update::Error-Mode=any update
+          dependency_command SDK_APT_INSTALL_LIBPULSE0 sudo apt-get install -y --no-install-recommends libpulse0
+
+          pulse_path=/usr/lib/x86_64-linux-gnu/libpulse.so.0
+          if pulse_real="$(readlink -e -- "$pulse_path")"; then
+            if [[ ! -f "$pulse_real" || ! -r "$pulse_real" ]]; then
+              printf 'SDK_LIBPULSE_FILE_EXIT=1\n' >> "$report"
+              dependency_fail SDK_LIBPULSE_FILE_NOT_READABLE 1
+            fi
+          else
+            rc=$?
+            printf 'SDK_LIBPULSE_FILE_EXIT=%s\n' "$rc" >> "$report"
+            dependency_fail SDK_LIBPULSE_FILE_NOT_FOUND "$rc"
+          fi
+          printf 'SDK_LIBPULSE_FILE_EXIT=0\nSDK_LIBPULSE_FILE=%s\n' "$pulse_path" >> "$report"
+
+          if cache="$(LC_ALL=C ldconfig -p 2>&1)"; then
+            printf 'SDK_LDCONFIG_EXIT=0\n' >> "$report"
+          else
+            rc=$?
+            set +e
+            printf '%s\n' "$cache" | drain_on_failure bash host-network.sh --sanitize >> "$report"
+            cache_log_rc=("${PIPESTATUS[@]}")
+            set -e
+            printf 'SDK_LDCONFIG_EXIT=%s\nSDK_LDCONFIG_LOG_SOURCE_EXIT=%s\nSDK_LDCONFIG_LOG_SANITIZER_EXIT=%s\n' \
+              "$rc" "${cache_log_rc[0]}" "${cache_log_rc[1]}" >> "$report"
+            if (( cache_log_rc[0] != 0 || cache_log_rc[1] != 0 )); then
+              printf 'SDK_DIAGNOSTIC_REASON=SDK_DEPENDENCY_LOG_FAILED\n' >> "$report"
+            fi
+            dependency_fail SDK_LDCONFIG_FAILED "$rc"
+          fi
+          registered=""
+          while IFS= read -r candidate; do
+            if candidate_real="$(readlink -e -- "$candidate")" && [[ "$candidate_real" == "$pulse_real" ]]; then
+              registered="$candidate"
+              break
+            fi
+          done < <(printf '%s\n' "$cache" | awk '$1=="libpulse.so.0" && $(NF-1)=="=>" {print $NF}')
+          if [[ -z "$registered" ]]; then
+            printf 'SDK_LIBPULSE_CACHE_EXIT=1\n' >> "$report"
+            dependency_fail SDK_LIBPULSE_NOT_REGISTERED 1
+          fi
+          printf 'SDK_LIBPULSE_CACHE_EXIT=0\nSDK_LIBPULSE_CACHE_PATH=%s\n' "$registered" >> "$report"
+
+          bash install-sdk.sh --append-receipt
 
           sdkmanager_bin="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
           test -n "$sdkmanager_bin"
@@ -291,6 +371,41 @@ jobs:
                       "category":("infrastructure" if failed not in (None,"probe") else
                                   "android_probe" if failed == "probe" else None),
                       "reason":causes.get(failed),"probe":probe}
+          if failed == "sdk" and (out/"sdk-install-receipt.txt").is_file():
+              sdk_receipt = (out/"sdk-install-receipt.txt").read_text(errors="replace").splitlines()
+              sdk_reasons = {
+                  "SDK_APT_UPDATE_FAILED", "SDK_APT_INSTALL_LIBPULSE0_FAILED", "SDK_DEPENDENCY_LOG_FAILED",
+                  "SDK_LIBPULSE_FILE_NOT_FOUND", "SDK_LIBPULSE_FILE_NOT_READABLE", "SDK_LDCONFIG_FAILED",
+                  "SDK_LIBPULSE_NOT_REGISTERED", "SDK_EMULATOR_VERSION_FAILED",
+                  "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", "SDK_EMULATOR_BINARY_MISSING_OR_NOT_EXECUTABLE",
+                  "SDKMANAGER_NOT_FOUND", "SDK_LICENSE_ACCEPTANCE_FAILED", "SDK_INSTALL_FAILED", "SDK_LIST_FAILED",
+                  "SDK_EMULATOR_LDD_FAILED", "SDK_LOG_CAPTURE_FAILED",
+              }
+              for line in reversed(sdk_receipt):
+                  if line.startswith("SDK_FAILURE_REASON=") and line.split("=", 1)[1] in sdk_reasons:
+                      evidence["reason"] = line.split("=", 1)[1]
+                      break
+              diagnostic_reasons = []
+              sdk_codes = {}
+              missing_libraries = []
+              for line in sdk_receipt:
+                  key, _, value = line.partition("=")
+                  if key == "SDK_DIAGNOSTIC_REASON" and value in sdk_reasons:
+                      if value not in diagnostic_reasons:
+                          diagnostic_reasons.append(value)
+                  if key.startswith(("SDK_", "EMULATOR_")) and key.endswith("_EXIT") and 1 <= len(value) <= 3 and value.isascii() and value.isdigit():
+                      sdk_codes[key] = int(value)
+                  if key == "EMULATOR_LDD_MISSING_DETAIL":
+                      target, library, rc_text = value.split("|") if value.count("|") == 2 else ("", "", "")
+                      if target in {"emulator/emulator", "emulator/qemu/linux-x86_64/qemu-system-x86_64"} and library and all(
+                          c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.+_-" for c in library
+                      ) and rc_text.startswith("ldd_exit=") and 1 <= len(rc_text[9:]) <= 3 and rc_text[9:].isascii() and rc_text[9:].isdigit():
+                          missing_libraries.append({"target":target, "library":library, "ldd_exit_code":int(rc_text[9:])})
+              evidence["sdk_exit_codes"] = sdk_codes
+              evidence["sdk_diagnostic_reasons"] = diagnostic_reasons
+              evidence["sdk_missing_libraries"] = missing_libraries
+              if "SDK_STEP_EXIT" in sdk_codes:
+                  evidence["sdk_exit_code"] = sdk_codes["SDK_STEP_EXIT"]
           if failed == "probe" and probe and probe.get("reasons"):
               evidence["reason"] = probe.get("reason") or probe["reasons"][0]
               evidence["category"] = "infrastructure" if probe.get("failure_stage") == "preflight" else "android_probe"
