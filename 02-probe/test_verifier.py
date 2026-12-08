@@ -663,6 +663,9 @@ def sdk_dependency_cases(source):
     ldd_order = base_order + ["LDD_LAUNCHER","LDD_QEMU"]
     cases = (
         ("success", 0, None, ldd_order, "EMULATOR_VERSION_EXIT=0"),
+        ("inherited_sigpipe_ignored", 0, None, ldd_order, "SDK_LICENSES_YES_EXIT=141"),
+        ("license_feeder_real_failure", 1, "SDK_LOG_CAPTURE_FAILED", base_order[:6], "SDK_LICENSES_YES_EXIT=1"),
+        ("license_feeder_and_command_failure", 44, "SDK_LICENSE_ACCEPTANCE_FAILED", base_order[:6], "SDK_LICENSES_YES_EXIT=1"),
         ("qemu_missing_dep", 1, "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", ldd_order, "EMULATOR_VERSION_EXIT=0"),
         ("launcher_missing_dep", 1, "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", ldd_order, "EMULATOR_VERSION_EXIT=0"),
         ("ldd_failed_alone", 17, "SDK_EMULATOR_LDD_FAILED", ldd_order, "EMULATOR_LDD_QEMU_EXIT=17"),
@@ -744,7 +747,7 @@ def sdk_dependency_cases(source):
                     case "$2" in
                       --licenses)
                         echo SDK_LICENSES >> "$TRACE"; echo fixture-licenses
-                        if [ "$CASE" = license_command_failure ]; then exit 44; fi ;;
+                        case "$CASE" in license_command_failure|license_feeder_and_command_failure) exit 44 ;; esac ;;
                       --install)
                         echo SDK_INSTALL >> "$TRACE"; echo fixture-install
                         case "$CASE" in
@@ -799,12 +802,21 @@ def sdk_dependency_cases(source):
                 esac
                 { if [ -n "$line" ]; then printf '%s\n' "$line"; fi; cat; } | /usr/bin/tail "$@"
                 ''')
+            if name in {"license_feeder_real_failure","license_feeder_and_command_failure"}:
+                stub(bin/"yes", "echo fixture-feeder-write-error >&2; exit 1\n")
             trace=root/"commands.txt"
             env=dict(os.environ,PATH=str(bin)+":/usr/bin:/bin",CASE=name,TRACE=str(trace),
                      STUB_PULSE=str(stub_pulse),ANDROID_HOME=str(sdk),GITHUB_PATH=str(root/"actions-path"),
                      GITHUB_WORKSPACE=td,RUNNER_TEMP=td,GITHUB_RUN_ID="123",GITHUB_RUN_ATTEMPT="1")
             cmd=["bash","-e","-o","pipefail","-c"]
-            attempt=subprocess.run([*cmd,sdk_step],env=env,capture_output=True,text=True,timeout=20)
+            launch=cmd
+            if name=="inherited_sigpipe_ignored":
+                # Show the previous unguarded feeder really exits 1 on this exact condition.
+                old=subprocess.run([*cmd, """trap '' PIPE; set +e; yes | head -n 1 >/dev/null; echo "${PIPESTATUS[*]}" """],
+                                   env=env,capture_output=True,text=True,timeout=5)
+                assert old.stdout.strip()=="1 0" and "Broken pipe" in old.stderr, old
+                launch=["bash","-c","""trap '' PIPE; exec "$@" """, "ignored-pipe", *cmd]
+            attempt=subprocess.run([*launch,sdk_step],env=env,capture_output=True,text=True,timeout=20)
             raw=(folder/"out/sdk-install-receipt.txt").read_text()
             assert attempt.returncode==rc and f"SDK_STEP_EXIT={rc}" in raw and marker in raw, (name,attempt,raw)
             assert trace.read_text().splitlines()==order, (name,trace.read_text())
@@ -832,6 +844,12 @@ def sdk_dependency_cases(source):
                 for file in manifest["files"]:
                     if file["name"]!="artifact-manifest.json":
                         assert hashlib.sha256((out/file["name"]).read_bytes()).hexdigest()==file["sha256"]
+                if name in {"license_feeder_real_failure","license_feeder_and_command_failure"}:
+                    assert "fixture-feeder-write-error" in attempt.stderr
+                    assert summary["sdk_exit_codes"]["SDK_LICENSES_YES_EXIT"]==1
+                    assert summary["sdk_exit_codes"]["SDK_LICENSES_EXIT"]==(44 if name.endswith("_and_command_failure") else 0)
+                    assert "SDK_LICENSE_FEEDER_FAILED" in summary["sdk_diagnostic_reasons"]
+                    assert "SDK_LOG_CAPTURE_FAILED" in summary["sdk_diagnostic_reasons"]
                 if "SANITIZER_EXIT" in marker or "TAIL_EXIT" in marker:
                     assert "SDK_LOG_CAPTURE_FAILED" in summary["sdk_diagnostic_reasons"]
                     code, value = marker.split("=")

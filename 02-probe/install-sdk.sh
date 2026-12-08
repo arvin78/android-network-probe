@@ -31,7 +31,9 @@ run_logged() {
   local -a p
   shift
   if [[ "$stage" == SDK_LICENSES ]]; then
-    yes | "$@" 2>&1 | drain_on_failure bash host-network.sh --sanitize | drain_on_failure tail -n 160 >> "$report"
+    # The runner can inherit SIGPIPE ignored; GNU yes then exits 1 on normal EPIPE.
+    # Reset it only for the feeder so normal downstream closure is unambiguous (141).
+    env --default-signal=PIPE yes | "$@" 2>&1 | drain_on_failure bash host-network.sh --sanitize | drain_on_failure tail -n 160 >> "$report"
     p=("${PIPESTATUS[@]}")
     feeder_rc="${p[0]}"
     p=("${p[@]:1}")
@@ -44,7 +46,10 @@ run_logged() {
   if [[ "$stage" == SDK_LICENSES ]]; then
     record "SDK_LICENSES_YES_EXIT=$feeder_rc" || capture_rc=1
     # yes normally stops at SIGPIPE when sdkmanager closes its input.
-    if (( feeder_rc != 0 && feeder_rc != 141 )); then capture_rc="$feeder_rc"; fi
+    if (( feeder_rc != 0 && feeder_rc != 141 )); then
+      record "SDK_DIAGNOSTIC_REASON=SDK_LICENSE_FEEDER_FAILED" || true
+      capture_rc="$feeder_rc"
+    fi
   fi
   record "${stage}_EXIT=$command_rc" "${stage}_SANITIZER_EXIT=${p[1]}" "${stage}_TAIL_EXIT=${p[2]}" || capture_rc=1
   if (( p[1] != 0 )); then capture_rc="${p[1]}"; elif (( p[2] != 0 )); then capture_rc="${p[2]}"; fi
