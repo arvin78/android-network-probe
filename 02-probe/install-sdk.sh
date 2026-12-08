@@ -108,6 +108,17 @@ missing=0
 target_missing=0
 ldd_failure_rc=0
 diagnostic_capture_rc="$version_capture_rc"
+# The installed launcher extends the loader search path before exec'ing QEMU.
+# Recreate only those bundled paths for the direct QEMU dependency check; do not
+# inherit unrelated runner library paths or modify the environment of later steps.
+qemu_library_path=""
+qemu_library_dirs=()
+for dir in lib64/libstdc++ lib64/vulkan lib64/gles_swiftshader lib64 lib64/qt/lib; do
+  if [[ -d "$sdk/emulator/$dir" ]]; then
+    qemu_library_path+="${qemu_library_path:+:}$sdk/emulator/$dir"
+    qemu_library_dirs+=("$dir")
+  fi
+done
 not_found='^[[:space:]]*([[:alnum:].+_-]+)[[:space:]]+=>[[:space:]]+not[[:space:]]+found([[:space:]]|$)'
 for role in LAUNCHER QEMU; do
   case "$role" in
@@ -122,7 +133,13 @@ for role in LAUNCHER QEMU; do
     continue
   fi
   ldd_rc=0
-  ldd_output="$(LC_ALL=C ldd "$target" 2>&1)" || ldd_rc=$?
+  if [[ "$role" == QEMU ]]; then
+    dirs="$(IFS=:; printf '%s' "${qemu_library_dirs[*]}")"
+    record "EMULATOR_LDD_QEMU_BUNDLED_LIBRARY_DIRS=${dirs:-none}" || diagnostic_capture_rc=1
+    ldd_output="$(LC_ALL=C LD_LIBRARY_PATH="$qemu_library_path" ldd "$target" 2>&1)" || ldd_rc=$?
+  else
+    ldd_output="$(LC_ALL=C ldd "$target" 2>&1)" || ldd_rc=$?
+  fi
   record "EMULATOR_LDD_TARGET=$rel" "EMULATOR_LDD_EXIT=$ldd_rc" "EMULATOR_LDD_${role}_EXIT=$ldd_rc" || diagnostic_capture_rc=1
   if (( ldd_rc != 0 )); then
     record "SDK_DIAGNOSTIC_REASON=SDK_EMULATOR_LDD_FAILED" || diagnostic_capture_rc=1

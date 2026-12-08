@@ -666,6 +666,8 @@ def sdk_dependency_cases(source):
         ("inherited_sigpipe_ignored", 0, None, ldd_order, "SDK_LICENSES_YES_EXIT=141"),
         ("license_feeder_real_failure", 1, "SDK_LOG_CAPTURE_FAILED", base_order[:6], "SDK_LICENSES_YES_EXIT=1"),
         ("license_feeder_and_command_failure", 44, "SDK_LICENSE_ACCEPTANCE_FAILED", base_order[:6], "SDK_LICENSES_YES_EXIT=1"),
+        ("qemu_sdk_paths", 0, None, ldd_order, "EMULATOR_LDD_QEMU_BUNDLED_LIBRARY_DIRS=lib64:lib64/qt/lib"),
+        ("qemu_sdk_paths_missing_dependency", 1, "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", ldd_order, "EMULATOR_LDD_QEMU_BUNDLED_LIBRARY_DIRS=lib64:lib64/qt/lib"),
         ("qemu_missing_dep", 1, "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", ldd_order, "EMULATOR_VERSION_EXIT=0"),
         ("launcher_missing_dep", 1, "SDK_EMULATOR_SHARED_LIBRARIES_MISSING", ldd_order, "EMULATOR_VERSION_EXIT=0"),
         ("ldd_failed_alone", 17, "SDK_EMULATOR_LDD_FAILED", ldd_order, "EMULATOR_LDD_QEMU_EXIT=17"),
@@ -770,10 +772,13 @@ def sdk_dependency_cases(source):
                     ''')
             if name!="qemu_absent":
                 stub(sdk/"emulator/qemu/linux-x86_64/qemu-system-x86_64", "exit 98\n")
+            if name.startswith("qemu_sdk_paths"):
+                (sdk/"emulator/lib64/qt/lib").mkdir(parents=True)
             stub(bin/"ldd", '''
                 case "$1" in
                   */emulator)
                     echo LDD_LAUNCHER >> "$TRACE"
+                    case "$CASE" in qemu_sdk_paths*) [ "${LD_LIBRARY_PATH:-}" = /unrelated/runner/lib ] || exit 89 ;; esac
                     echo "libc.so.6 => /fixture/libc.so.6"
                     if [ "$CASE" = launcher_missing_dep ]; then echo "libfixture.so.5 => not found"; fi ;;
                   */qemu-system-x86_64)
@@ -781,6 +786,11 @@ def sdk_dependency_cases(source):
                     echo fixture-ldd-qemu
                     case "$CASE" in
                       missing_other_libs) printf '%s\n' "libother.so.2 => not found" "libextra.so.7 => not found" ;;
+                      qemu_sdk_paths*)
+                        expected="$ANDROID_HOME/emulator/lib64:$ANDROID_HOME/emulator/lib64/qt/lib"
+                        [ "${LD_LIBRARY_PATH:-}" = "$expected" ] || { echo "libbundled.so => not found"; exit; }
+                        echo "libbundled.so => $ANDROID_HOME/emulator/lib64/libbundled.so"
+                        if [ "$CASE" = qemu_sdk_paths_missing_dependency ]; then echo "libunavailable.so => not found"; fi ;;
                       qemu_missing_dep) echo "libfixture.so.5 => not found" ;;
                       ldd_failed_alone|ldd_does_not_find_problem) echo fixture-ldd-error >&2; exit 17 ;;
                     esac ;;
@@ -808,6 +818,8 @@ def sdk_dependency_cases(source):
             env=dict(os.environ,PATH=str(bin)+":/usr/bin:/bin",CASE=name,TRACE=str(trace),
                      STUB_PULSE=str(stub_pulse),ANDROID_HOME=str(sdk),GITHUB_PATH=str(root/"actions-path"),
                      GITHUB_WORKSPACE=td,RUNNER_TEMP=td,GITHUB_RUN_ID="123",GITHUB_RUN_ATTEMPT="1")
+            if name.startswith("qemu_sdk_paths"):
+                env["LD_LIBRARY_PATH"]="/unrelated/runner/lib"
             cmd=["bash","-e","-o","pipefail","-c"]
             launch=cmd
             if name=="inherited_sigpipe_ignored":
@@ -855,6 +867,8 @@ def sdk_dependency_cases(source):
                     code, value = marker.split("=")
                     assert summary["sdk_exit_codes"][code]==int(value)
                     assert summary["sdk_exit_codes"][code.rsplit("_",2)[0]+"_EXIT"]==(43 if name=="install_and_sanitizer_failure" else 0)
+                if name=="qemu_sdk_paths_missing_dependency":
+                    assert [(x["library"],x["ldd_exit_code"]) for x in summary["sdk_missing_libraries"]]==[("libunavailable.so",0)]
                 if name in {"qemu_missing_dep","launcher_missing_dep","missing_other_libs"}:
                     paths={x["target"] for x in summary["sdk_missing_libraries"]}
                     assert paths==({"emulator/emulator"} if name=="launcher_missing_dep" else
