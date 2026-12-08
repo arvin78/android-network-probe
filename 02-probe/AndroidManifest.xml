@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="probe.net">
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+  <application android:label="Independent HTTPS Probe" android:usesCleartextTraffic="false"/>
+  <instrumentation android:name=".NetworkProbe" android:targetPackage="probe.net"/>
+</manifest>
