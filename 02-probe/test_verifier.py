@@ -6,6 +6,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 import textwrap
 import re
 
@@ -889,6 +890,168 @@ def sdk_dependency_cases(source):
             print(f"PASS SDK fixture {name} -> exit {rc}; {cause or 'SDK_INSTALL_OK'}; {marker}")
 
 
+def boot_gate_cases(workflow):
+    step = workflow_step(workflow, "Create and boot clean Android 13 x86_64 AVD")
+    collector = workflow_step(workflow, "Collect diagnostics even after failed steps")
+    cases = (
+        ("registered", None, 0, True),
+        ("registry_missing", "AVD_REGISTRY_INI_MISSING", 1, False),
+        ("wrong_avd_home", "AVD_REGISTRY_INI_MISSING", 1, False),
+        ("tools_disagree", "AVD_MANAGER_EMULATOR_REGISTRY_MISMATCH", 1, False),
+        ("wrong_registered_path", "AVD_REGISTRY_PATH_MISMATCH", 1, False),
+        ("config_missing", "AVD_CONFIG_INI_MISSING", 1, False),
+        ("config_malformed", "AVD_CONFIG_INI_INVALID", 1, False),
+        ("wrong_image_reference", "AVD_CONFIG_IMAGE_PATH_MISMATCH", 1, False),
+        ("system_image_missing", "AVD_SYSTEM_IMAGE_MISSING", 1, False),
+        ("wrong_image_identity", "AVD_SYSTEM_IMAGE_IDENTITY_MISMATCH", 1, False),
+        ("immediate_exit", "AVD_UNKNOWN_AT_LAUNCH", 23, True),
+        ("immediate_exit_while_adb_hangs", "EMULATOR_PROCESS_EXITED", 42, True),
+        ("adb_delayed_then_ready", None, 0, True),
+        ("wrong_runtime_release", "WRONG_ANDROID_RELEASE", 1, True),
+    )
+    fake = r"""
+import os, pathlib, sys, time
+P = pathlib.Path
+case = os.environ["BOOT_CASE"]
+trace = P(os.environ["BOOT_TRACE"])
+def event(s):
+    with trace.open("a") as f: f.write(s + "\n")
+name = "rahyab_api33"
+kind = P(sys.argv[0]).name
+args = sys.argv[1:]
+home = P(os.environ["ANDROID_AVD_HOME"])
+assert home.is_absolute() and home == P(os.environ["ANDROID_USER_HOME"])/"avd"
+assert home == P(os.environ["ANDROID_SDK_HOME"])/".android"/"avd"
+if kind == "avdmanager":
+    if args[:2] == ["create", "avd"]:
+        event("CREATE")
+        assert args[args.index("--package")+1] == "system-images;android-33;default;x86_64"
+        avd = P(args[args.index("--path")+1])
+        assert avd == home / (name+".avd")
+        avd.mkdir()
+        ini = home / (name+".ini")
+        if case == "wrong_avd_home":
+            ini = P(os.environ["GITHUB_WORKSPACE"]) / (name+".ini")
+        if case != "registry_missing":
+            path = avd if case != "wrong_registered_path" else home/"other.avd"
+            ini.write_text(f"target=android-33\npath={path}\npath.rel=avd/{name}.avd\n")
+        if case != "config_missing":
+            image = "system-images/android-33/default/x86_64/" if case != "wrong_image_reference" else "system-images/android-34/default/x86_64/"
+            cfg = f"abi.type=x86_64\nhw.cpu.arch=x86_64\ntag.id=default\nimage.sysdir.1={image}\n"
+            if case == "config_malformed":
+                cfg += "abi.type=x86_64\n"
+            (avd/"config.ini").write_text(cfg)
+    else:
+        assert args == ["list","avd"]
+        event("MANAGER_LIST")
+        print(f"    Name: {name}\n  Device: pixel_2\n    Path: {home}/{name}.avd\n  Target: Default Android System Image")
+elif kind == "emulator":
+    if args == ["-list-avds"]:
+        event("EMULATOR_LIST")
+        if case != "tools_disagree": print(name)
+    else:
+        assert args[args.index("-port")+1] == "5554" and args[args.index("-accel")+1] == "on"
+        assert "-no-snapshot" in args and "-wipe-data" in args
+        event("LAUNCH")
+        print("fixture complete emulator evidence", flush=True)
+        if case == "immediate_exit":
+            print("Unknown AVD name [rahyab_api33]", flush=True)
+            sys.exit(23)
+        if case == "immediate_exit_while_adb_hangs":
+            time.sleep(.25)
+            print("terminal fixture error", flush=True)
+            sys.exit(42)
+        time.sleep(8)
+elif kind == "adb":
+    if args == ["start-server"]: event("ADB_SERVER")
+    elif args == ["devices"]: print("List of devices attached")
+    else:
+        assert args[:2] == ["-s","emulator-5554"]
+        args = args[2:]
+        if args == ["get-state"]:
+            event("ADB_POLL")
+            if case == "immediate_exit_while_adb_hangs":
+                time.sleep(8)
+            if case == "adb_delayed_then_ready" and trace.read_text().count("ADB_POLL") < 3:
+                sys.exit(1)
+            print("device")
+        elif args[:2] == ["shell","getprop"]:
+            event("PROP_"+args[-1])
+            print({"sys.boot_completed":"1","ro.build.version.sdk":"33","ro.product.cpu.abi":"x86_64",
+                   "ro.build.version.release":"14" if case == "wrong_runtime_release" else "13"}[args[-1]])
+        else: print("null")
+"""
+    for case, reason, rc, launch in cases:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            work = root/"probe"
+            (work/"out").mkdir(parents=True)
+            sdk = root/"sdk"
+            bindir = root/"bin"
+            bindir.mkdir()
+            image = sdk/"system-images/android-33/default/x86_64"
+            image.mkdir(parents=True)
+            for part in ("system.img", "vendor.img", "kernel-ranchu", "ramdisk.img", "userdata.img"):
+                if not (case == "system_image_missing" and part == "system.img"):
+                    (image/part).write_bytes(b"fixture")
+            api = 34 if case == "wrong_image_identity" else 33
+            (image/"source.properties").write_text(f"AndroidVersion.ApiLevel={api}\nSystemImage.Abi=x86_64\nSystemImage.TagId=default\n")
+            for path in (bindir/"avdmanager", bindir/"adb", sdk/"emulator/emulator"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("#!/usr/bin/env python3\n"+fake)
+                path.chmod(0o755)
+            trace = root/"trace"
+            env = dict(os.environ, PATH=str(bindir)+":/usr/bin:/bin", GITHUB_WORKSPACE=td,
+                       ANDROID_HOME=str(sdk), RUNNER_TEMP=td, BOOT_CASE=case, BOOT_TRACE=str(trace),
+                       GITHUB_RUN_ID="124", GITHUB_RUN_ATTEMPT="1", ANDROID_AVD_HOME="/stale/avd",
+                       ANDROID_USER_HOME="/stale/user", ANDROID_SDK_HOME="/stale/sdk")
+            cmd = ["bash","-e","-o","pipefail","-c"]
+            started = time.monotonic()
+            result = subprocess.run([*cmd,step],env=env,capture_output=True,text=True,timeout=12)
+            elapsed = time.monotonic()-started
+            pid = work/"out/emulator.pid"
+            if pid.exists():
+                try: os.kill(int(pid.read_text()), 15)
+                except ProcessLookupError: pass
+            boot_log = (work/"out/boot-check.txt").read_text()
+            observed = trace.read_text() if trace.exists() else ""
+            assert result.returncode == rc, (case,result,boot_log)
+            assert ("LAUNCH\n" in observed) is launch, (case,observed)
+            assert "AVD_INHERITED_ANDROID_AVD_HOME=/stale/avd" in boot_log
+            if reason:
+                assert f"BOOT_FAILURE_REASON={reason}\n" in boot_log
+            else:
+                assert "AVD_REGISTRATION_VERIFIED" in boot_log and "BOOT_COMPLETED=1" in boot_log
+                assert "ANDROID_API=33" in boot_log and "ANDROID_RELEASE=13" in boot_log
+            if case.startswith("immediate_exit"):
+                assert elapsed < 3, (case,elapsed)
+                assert f"EMULATOR_EXIT_CODE={rc}" in boot_log and "EMULATOR_LOG_TAIL_BEGIN" in boot_log
+                if case.endswith("adb_hangs"): assert "ADB_POLL" in observed
+            if case == "adb_delayed_then_ready":
+                assert observed.count("ADB_POLL") >= 3
+            if case == "wrong_avd_home":
+                assert (root/"rahyab_api33.ini").is_file()
+            env["PROBE_STEP_RESULTS"] = json.dumps({k:{"outcome":v} for k,v in (
+                ("source","success"),("offline","success"),("host","success"),("sdk","success"),("kvm","success"),
+                ("boot","failure" if reason else "success"),("build","skipped"),("probe","skipped"))})
+            col = subprocess.run([*cmd,collector],env=env,capture_output=True,text=True,timeout=10)
+            assert col.returncode == 0, (case,col.stderr)
+            delivered = work/"artifact"
+            manifest = json.loads((delivered/"artifact-manifest.json").read_text())
+            summary = json.loads((delivered/"job-summary.json").read_text())
+            assert len(manifest["files"]) == len(list(delivered.iterdir())) == 24
+            if reason:
+                assert summary["reason"] == manifest["stop_reason"] == reason
+                assert summary["boot_exit_code"] == rc
+            if case.startswith("immediate_exit"):
+                assert summary["emulator_exit_code"] == rc
+                assert "fixture complete emulator evidence" in (delivered/"emulator.log").read_text()
+            for item in manifest["files"]:
+                if item["name"] != "artifact-manifest.json":
+                    assert hashlib.sha256((delivered/item["name"]).read_bytes()).hexdigest() == item["sha256"]
+            print(f"PASS boot fixture {case} -> {reason or 'BOOT_COMPLETED'}; exit {rc}; Artifact 24/24")
+
+
 if __name__ == "__main__":
     run_verifier_cases()
     run_harness_cases()
@@ -899,3 +1062,4 @@ if __name__ == "__main__":
     emergency_cases(workflow)
     evidence_cases(workflow)
     sdk_dependency_cases(workflow)
+    boot_gate_cases(workflow)

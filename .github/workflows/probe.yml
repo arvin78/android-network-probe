@@ -189,81 +189,271 @@ jobs:
 
       - name: Create and boot clean Android 13 x86_64 AVD
         id: boot
-        timeout-minutes: 10
+        timeout-minutes: 12
         shell: bash
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/probe"
-          exec > >(tee out/boot-check.txt) 2>&1
-          avdmanager create avd --force \
-            -n rahyab_api33 \
-            -k "system-images;android-33;default;x86_64" \
-            --device "pixel_2" <<< "no"
+          mkdir -p out
+          python3 -u - <<'PYAVD' 2>&1 | tee out/boot-check.txt
+          import configparser
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess as sp
+          import sys
+          import tempfile
+          import time
 
-          "$ANDROID_HOME/emulator/emulator" \
-            -avd rahyab_api33 \
-            -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-            -gpu swiftshader_indirect -accel on \
-            -netdelay none -netspeed full \
-            > "$RUNNER_TEMP/rahyab-emulator.log" 2>&1 &
-          emulator_pid=$!
-          echo "$emulator_pid" > out/emulator.pid
+          NAME = "rahyab_api33"
+          SERIAL = "emulator-5554"
+          PACKAGE = "system-images;android-33;default;x86_64"
+          IMAGE_REL = Path(*PACKAGE.split(";"))
+          ENV_KEYS = ("HOME", "ANDROID_AVD_HOME", "ANDROID_SDK_HOME", "ANDROID_USER_HOME")
 
-          adb start-server
-          timeout 180 adb wait-for-device || { echo "ADB_WAIT_FOR_DEVICE_FAILED"; exit 1; }
+          class GateError(Exception):
+              def __init__(self, reason, detail="", rc=1):
+                  self.reason, self.detail, self.rc = reason, detail, rc
 
-          deadline=$((SECONDS + 240))
-          boot=""
-          while (( SECONDS < deadline )); do
-            boot="$(timeout 8 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
-            if [[ "$boot" == "1" ]]; then
-              break
-            fi
-            if ! kill -0 "$emulator_pid" 2>/dev/null; then
-              echo "EMULATOR_PROCESS_EXITED"
-              tail -n 80 "$RUNNER_TEMP/rahyab-emulator.log" || true
-              exit 1
-            fi
-            sleep 2
-          done
+          def show_environment(label, env):
+              for key in ENV_KEYS:
+                  print(f"{label}_{key}={env.get(key, '<unset>')}")
 
-          [[ "$boot" == "1" ]] || {
-            echo "EMULATOR_BOOT_TIMEOUT"
-            tail -n 80 "$RUNNER_TEMP/rahyab-emulator.log" || true
-            exit 1
-          }
+          def fail(reason, detail="", rc=1):
+              raise GateError(reason, detail, rc)
 
-          api="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
-          [[ "$api" == "33" ]] || {
-            echo "WRONG_ANDROID_API=$api"
-            exit 1
-          }
+          def load_ini(path, missing, malformed):
+              if not path.is_file():
+                  fail(missing, str(path))
+              try:
+                  # Android uses sectionless INI; no interpolation and no duplicate keys.
+                  cfg = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+                  cfg.optionxform = str
+                  cfg.read_string("[android]\n" + path.read_text(encoding="utf-8"))
+                  return dict(cfg["android"])
+              except (OSError, UnicodeError, configparser.Error) as exc:
+                  fail(malformed, f"{path}: {type(exc).__name__}")
 
-          abi="$(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
-          [[ "$abi" == "x86_64" ]] || {
-            echo "WRONG_ANDROID_ABI=$abi"
-            exit 1
-          }
+          def evidence(label, values, fields):
+              for key in fields:
+                  print(f"{label}[{key}]={values.get(key, '<unset>')}")
 
-          adb devices > out/adb-devices.txt
-          serial="$(awk 'NR > 1 && $2 == "device" {print $1; exit}' out/adb-devices.txt)"
-          [[ "$serial" == emulator-* ]] || {
-            echo "EMULATOR_SERIAL_NOT_FOUND"
-            exit 1
-          }
-          proxy_setting="$(adb -s "$serial" shell settings get global http_proxy | tr -d '\r' || true)"
-          case "$proxy_setting" in
-            ""|"null"|":0") proxy_state="not_configured" ;;
-            *) proxy_state="configured_value_redacted" ;;
-          esac
-          {
-            echo "BOOT_COMPLETED=$boot"
-            echo "ANDROID_API=$api"
-            echo "ANDROID_ABI=$abi"
-            echo "EMULATOR_SERIAL=$serial"
-            echo "GLOBAL_HTTP_PROXY=$proxy_state"
-          } > out/emulator-summary.txt
-          echo "AVD_BOOT_AND_DEVICE_CHECK_OK"
+          def tool(args, env, label, timeout=90, data=None):
+              try:
+                  res = sp.run(args, env=env, input=data, text=True, encoding="utf-8",
+                               errors="replace", stdout=sp.PIPE, stderr=sp.STDOUT, timeout=timeout)
+              except OSError as exc:
+                  fail(label + "_FAILED", type(exc).__name__, 127)
+              except sp.TimeoutExpired as exc:
+                  out = exc.stdout or b""
+                  print(out.decode(errors="replace") if isinstance(out, bytes) else out)
+                  fail(label + "_FAILED", "timeout", 124)
+              print(f"{label}_EXIT={res.returncode}")
+              print(res.stdout, end="" if res.stdout.endswith("\n") else "\n")
+              if res.returncode:
+                  fail(label + "_FAILED", rc=res.returncode)
+              return res.stdout
+
+          def create_and_verify(sdk, state, emulator, inherited):
+              sdk, state = sdk.resolve(), state.resolve()
+              avd_root = state / ".android" / "avd"
+              avd_dir = avd_root / (NAME + ".avd")
+              ini = avd_root / (NAME + ".ini")
+              env = dict(inherited, ANDROID_AVD_HOME=str(avd_root), ANDROID_SDK_HOME=str(state),
+                         ANDROID_USER_HOME=str(avd_root.parent))
+              show_environment("AVD_INHERITED", inherited)
+              show_environment("AVD_EFFECTIVE", env)
+              try:
+                  avd_root.mkdir(parents=True, mode=0o700)
+              except OSError as exc:
+                  fail("AVD_HOME_UNUSABLE", f"{avd_root}: {type(exc).__name__}")
+              print(f"AVD_EXPECTED_REGISTRY={ini}\nAVD_EXPECTED_DATA={avd_dir}\nAVD_EXPECTED_IMAGE={sdk / IMAGE_REL}")
+              print(f"AVDMANAGER_BINARY={shutil.which('avdmanager', path=env.get('PATH')) or '<not found>'}")
+              print(f"EMULATOR_BINARY={emulator}")
+              image = sdk / IMAGE_REL
+              for part in ("system.img", "vendor.img", "kernel-ranchu", "ramdisk.img", "userdata.img"):
+                  expected = image / part
+                  if not expected.is_file() or not expected.stat().st_size:
+                      fail("AVD_SYSTEM_IMAGE_MISSING", str(expected))
+              props = load_ini(image / "source.properties", "AVD_SYSTEM_IMAGE_METADATA_MISSING", "AVD_SYSTEM_IMAGE_METADATA_INVALID")
+              evidence("AVD_IMAGE", props, ("AndroidVersion.ApiLevel", "SystemImage.Abi", "SystemImage.TagId", "Pkg.Revision"))
+              if (props.get("AndroidVersion.ApiLevel"), props.get("SystemImage.Abi"), props.get("SystemImage.TagId")) != ("33", "x86_64", "default"):
+                  fail("AVD_SYSTEM_IMAGE_IDENTITY_MISMATCH")
+              tool(["avdmanager", "create", "avd", "--force", "--name", NAME, "--package", PACKAGE,
+                    "--path", str(avd_dir), "--device", "pixel_2"], env, "AVD_CREATE", data="no\n")
+              # Capture both tools even if registry/config checks later reject the result.
+              # Preserve the more specific file/registry failure if lists are also broken.
+              listed = {}
+              for label, args in (
+                  ("AVDMANAGER_LIST", ["avdmanager", "list", "avd"]),
+                  ("EMULATOR_AVD_LIST", [str(emulator), "-list-avds"]),
+              ):
+                  try:
+                      listed[label] = tool(args, env, label, timeout=35)
+                  except GateError as exc:
+                      listed[label] = exc
+              entries = load_ini(ini, "AVD_REGISTRY_INI_MISSING", "AVD_REGISTRY_INI_INVALID")
+              evidence("AVD_REGISTRY", entries, ("path", "path.rel", "target", "avd.ini.encoding"))
+              p = Path(entries.get("path", ""))
+              rel = entries.get("path.rel")
+              if (not p.is_absolute() or p.resolve() != avd_dir
+                      or rel and (Path(rel).is_absolute() or (avd_root.parent / rel).resolve() != avd_dir)):
+                  fail("AVD_REGISTRY_PATH_MISMATCH", str(p))
+              if entries.get("target") != "android-33":
+                  fail("AVD_REGISTRY_TARGET_MISMATCH", entries.get("target", "<unset>"))
+              if not avd_dir.is_dir():
+                  fail("AVD_DIRECTORY_MISSING", str(avd_dir))
+              cfg = load_ini(avd_dir / "config.ini", "AVD_CONFIG_INI_MISSING", "AVD_CONFIG_INI_INVALID")
+              evidence("AVD_CONFIG", cfg, ("AvdId", "abi.type", "hw.cpu.arch", "image.sysdir.1", "tag.id"))
+              if (cfg.get("abi.type"), cfg.get("hw.cpu.arch"), cfg.get("tag.id")) != ("x86_64", "x86_64", "default"):
+                  fail("AVD_CONFIG_IDENTITY_MISMATCH")
+              if cfg.get("AvdId", NAME) != NAME:
+                  fail("AVD_CONFIG_IDENTITY_MISMATCH", "AvdId")
+              image_setting = cfg.get("image.sysdir.1", "")
+              if not image_setting or (sdk / image_setting).resolve() != image.resolve():
+                  fail("AVD_CONFIG_IMAGE_PATH_MISMATCH", image_setting)
+              for result in listed.values():
+                  if isinstance(result, GateError):
+                      raise result
+              avds = listed["AVDMANAGER_LIST"]
+              pairs = re.findall(r"^\s*Name:\s*(\S+)\s*\n\s*(?:Device:[^\n]*\n\s*)?Path:\s*(.+?)\s*$",
+                                 avds, re.MULTILINE)
+              paths = [Path(path) for name, path in pairs if name == NAME]
+              if not paths:
+                  fail("AVD_NOT_LISTED_BY_AVDMANAGER")
+              if len(paths) != 1 or not paths[0].is_absolute() or paths[0].resolve() != avd_dir:
+                  fail("AVD_MANAGER_EMULATOR_REGISTRY_MISMATCH", repr(paths))
+              if NAME not in {line.strip() for line in listed["EMULATOR_AVD_LIST"].splitlines()}:
+                  fail("AVD_MANAGER_EMULATOR_REGISTRY_MISMATCH", "manager sees AVD; emulator does not")
+              print("AVD_REGISTRATION_VERIFIED")
+              return env
+
+          def raw_rc(rc):
+              return 128 - rc if rc < 0 else rc
+
+          def log_tail(log):
+              text = log.read_text(encoding="utf-8", errors="replace")
+              safe_tail = "\n".join(text.splitlines()[-80:])
+              print("EMULATOR_LOG_TAIL_BEGIN\n" + safe_tail + "\nEMULATOR_LOG_TAIL_END")
+              return text
+
+          def assert_alive(proc, log):
+              rc = proc.poll()
+              if rc is None:
+                  return
+              code = raw_rc(rc)
+              print(f"EMULATOR_EXIT_CODE={code}")
+              logs = log_tail(log)
+              if "Unknown AVD name" in logs:
+                  cause = "AVD_UNKNOWN_AT_LAUNCH"
+              elif "error while loading shared libraries" in logs:
+                  cause = "EMULATOR_LOADER_FAILED"
+              elif re.search(r"^.*(?:KVM is not|KVM is required|/dev/kvm.*denied)", logs, re.M | re.I):
+                  cause = "EMULATOR_KVM_RUNTIME_FAILED"
+              else:
+                  cause = "EMULATOR_PROCESS_EXITED"
+              fail(cause, "emulator exited", code or 1)
+
+          def adb_while_alive(proc, log, args, env, deadline):
+              assert_alive(proc, log)
+              limit = min(deadline, time.monotonic() + 3)
+              try:
+                  active_adb = sp.Popen(["adb", "-s", SERIAL, *args], env=env, text=True, encoding="utf-8",
+                                       errors="replace", stdout=sp.PIPE, stderr=sp.DEVNULL)
+              except OSError as exc:
+                  fail("ADB_QUERY_SPAWN_FAILED", type(exc).__name__, 127)
+              with active_adb as command:
+                  try:
+                      while time.monotonic() < limit:
+                          assert_alive(proc, log)
+                          try:
+                              output, _ = command.communicate(timeout=0.1)
+                          except sp.TimeoutExpired:
+                              continue
+                          assert_alive(proc, log)
+                          return output.strip() if command.returncode == 0 else ""
+                      return ""
+                  finally:
+                      if command.poll() is None:
+                          command.kill()
+                          command.communicate()
+
+          def launch_and_monitor(out, log, env, emulator):
+              tool(["adb", "start-server"], env, "ADB_SERVER_START", timeout=15)
+              existing = tool(["adb", "devices"], env, "ADB_PRELAUNCH_LIST", timeout=10)
+              if any(line.split()[:1] == [SERIAL] for line in existing.splitlines()):
+                  fail("ADB_SERIAL_ALREADY_IN_USE", SERIAL)
+              with log.open("wb") as stream:
+                  try:
+                      proc = sp.Popen([str(emulator), "-avd", NAME, "-port", "5554",
+                                      "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot", "-wipe-data",
+                                      "-gpu", "swiftshader_indirect", "-accel", "on", "-netdelay", "none",
+                                      "-netspeed", "full"], env=env, stdout=stream, stderr=sp.STDOUT,
+                                      stdin=sp.DEVNULL, start_new_session=True)
+                  except OSError as exc:
+                      fail("EMULATOR_SPAWN_FAILED", type(exc).__name__, 127)
+              started = time.monotonic()
+              (out / "emulator.pid").write_text(f"{proc.pid}\n")
+              print(f"EMULATOR_PID={proc.pid}\nEMULATOR_EXPECTED_SERIAL={SERIAL}")
+              def wait_for(args, expected, seconds, reason):
+                  deadline = time.monotonic() + seconds
+                  while time.monotonic() < deadline:
+                      if adb_while_alive(proc, log, args, env, deadline) == expected:
+                          return
+                      time.sleep(0.1)
+                  assert_alive(proc, log)
+                  log_tail(log)
+                  fail(reason, f"deadline {seconds}s", 124)
+              try:
+                  wait_for(["get-state"], "device", 180, "ADB_WAIT_FOR_DEVICE_FAILED")
+                  print(f"ADB_ONLINE_ELAPSED_MS={int((time.monotonic()-started)*1000)}")
+                  wait_for(["shell", "getprop", "sys.boot_completed"], "1", 240, "EMULATOR_BOOT_TIMEOUT")
+                  elapsed = int((time.monotonic()-started)*1000)
+                  def prop(key):
+                      return adb_while_alive(proc, log, ["shell", "getprop", key], env, time.monotonic()+3)
+                  api, abi, release = (prop(k) for k in ("ro.build.version.sdk", "ro.product.cpu.abi", "ro.build.version.release"))
+                  if api != "33":
+                      fail("WRONG_ANDROID_API", api)
+                  if abi != "x86_64":
+                      fail("WRONG_ANDROID_ABI", abi)
+                  if release != "13":
+                      fail("WRONG_ANDROID_RELEASE", release)
+                  proxy = adb_while_alive(proc, log, ["shell", "settings", "get", "global", "http_proxy"],
+                                          env, time.monotonic()+3)
+                  proxy_state = "not_configured" if proxy in {"", "null", ":0"} else "configured_value_redacted"
+                  summary = (f"BOOT_COMPLETED=1\nBOOT_ELAPSED_MS={elapsed}\nANDROID_API={api}\nANDROID_ABI={abi}\n"
+                             f"ANDROID_RELEASE={release}\nEMULATOR_SERIAL={SERIAL}\nGLOBAL_HTTP_PROXY={proxy_state}\n")
+                  (out / "emulator-summary.txt").write_text(summary)
+                  print(summary + "AVD_BOOT_AND_DEVICE_CHECK_OK")
+              except BaseException:
+                  if proc.poll() is None:
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=3)
+                      except sp.TimeoutExpired:
+                          proc.kill()
+                          proc.wait(timeout=3)
+                  raise
+
+          def main():
+              out = Path("out")
+              out.mkdir(exist_ok=True)
+              sdk = Path(os.environ["ANDROID_HOME"]).resolve()
+              temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+              emulator = sdk / "emulator" / "emulator"
+              state = Path(tempfile.mkdtemp(prefix="android-probe-avd-", dir=temp))
+              try:
+                  env = create_and_verify(sdk, state, emulator, os.environ.copy())
+                  launch_and_monitor(out, temp / "rahyab-emulator.log", env, emulator)
+              except GateError as exc:
+                  print(f"BOOT_FAILURE_REASON={exc.reason}\nBOOT_FAILURE_DETAIL={exc.detail}\nBOOT_STEP_EXIT={raw_rc(exc.rc)}")
+                  return raw_rc(exc.rc)
+              return 0
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYAVD
 
       - name: Build independent probe APK
         id: build
@@ -419,7 +609,17 @@ jobs:
               name, markers = stage_evidence[failed]
               if (out/name).exists():
                   log = (out/name).read_text(errors="replace")
-                  evidence["reason"] = next((marker for marker in markers if marker in log), evidence["reason"])
+                  if failed == "boot":
+                      import re
+                      primary = re.findall(r"^BOOT_FAILURE_REASON=([A-Z][A-Z0-9_]{2,79})$", log, re.M)
+                      for key, field in (("EMULATOR_EXIT_CODE", "emulator_exit_code"), ("BOOT_STEP_EXIT", "boot_exit_code")):
+                          matches = re.findall(rf"^{key}=([0-9]{{1,3}})$", log, re.M)
+                          if len(matches) == 1:
+                              evidence[field] = int(matches[0])
+                  else:
+                      primary = []
+                  evidence["reason"] = (primary[-1] if primary else
+                                        next((m for m in markers if m in log), evidence["reason"]))
           evidence["status"] = ("PASS" if not failed and all(steps.get(k) == "success" for k in step_order)
                                and probe and probe.get("gate") == "PASS"
                                and probe.get("classification") == "DIRECT_PASS"
