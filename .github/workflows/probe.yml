@@ -1,0 +1,535 @@
+name: Independent Android HTTPS Probe
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  android-network-probe:
+    name: Android 13 API 33 x86_64 network gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Fetch exact public source revision without checkout token
+        id: source
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/probe/out"
+          out="$GITHUB_WORKSPACE/probe/out/source-fetch.txt"
+          : > "$out"
+          tmp="$(mktemp)"
+          source_phase=init
+          finish_source() {
+            rc=$?
+            sed -E  -e 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@[:space:]]+@#\1[redacted]@#g'  -e 's#(https?://[^?[:space:]]+)\?[^[:space:]]+#\1?[redacted]#g'  -e 's#((authorization|proxy-authorization|cookie|set-cookie)[[:space:]]*[:=]).*#\1 [redacted]#Ig'  -e 's#((access_token|token|key|password|signature)[[:space:]]*[:=][[:space:]]*)[^[:space:]&,;]+#\1[redacted]#Ig'  -e 's#(github_pat_|gh[pousr]_)[a-zA-Z0-9_]+#[redacted]#g' < "$tmp" | tail -n 120 >> "$out"
+            printf 'SOURCE_PHASE=%s\nSOURCE_FETCH_EXIT=%s\n' "$source_phase" "$rc" >> "$out"
+            rm -f "$tmp"
+          }
+          trap finish_source EXIT
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_ASKPASS SSH_ASKPASS GIT_TRACE GIT_TRACE_PACKET GIT_TRACE_CURL GIT_TRACE2 GIT_CURL_VERBOSE
+          src="$RUNNER_TEMP/rahyab-source"
+          exec 2>"$tmp"
+          git init -q "$src"
+          git -C "$src" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          source_phase=fetch
+          git -C "$src" -c credential.helper= fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          source_phase=checkout
+          git -C "$src" checkout --detach FETCH_HEAD
+
+          source_phase=copy
+          for path in AndroidManifest.xml NetworkProbe.java build.sh host-network.sh install-sdk.sh run.sh test_verifier.py verify_result.py; do
+            install -m 0644 "$src/02-probe/$path" "$GITHUB_WORKSPACE/probe/$path"
+          done
+          printf 'SOURCE_SHA=%s\n' "$(git -C "$src" rev-parse HEAD)" \
+            > "$GITHUB_WORKSPACE/probe/out/source-revision.txt"
+          source_phase=complete
+
+      - name: Run offline validation fixtures before installing the SDK
+        id: offline
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/probe"
+          PROBE_WORKFLOW_FILE="$RUNNER_TEMP/rahyab-source/.github/workflows/probe.yml" \
+            python3 -u test_verifier.py 2>&1 | tee out/offline-tests.txt
+
+      - name: Diagnose direct runner HTTPS without proxy
+        id: host
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/probe"
+          bash host-network.sh
+
+
+      - name: Install Android SDK API 35, Build Tools 35.0.0 and API 33 system image
+        id: sdk
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/probe"
+          bash install-sdk.sh
+
+          sdkmanager_bin="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          test -n "$sdkmanager_bin"
+          echo "$(dirname "$sdkmanager_bin")" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+
+      - name: Verify KVM acceleration is actually available
+        id: kvm
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee "$GITHUB_WORKSPACE/probe/out/kvm-check.txt") 2>&1
+          test -c /dev/kvm || {
+            echo "KVM_DEVICE_MISSING"
+            exit 1
+          }
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sudo udevadm settle --timeout=10
+          fi
+          test -r /dev/kvm && test -w /dev/kvm || { echo "KVM_NOT_ACCESSIBLE"; exit 1; }
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+
+      - name: Create and boot clean Android 13 x86_64 AVD
+        id: boot
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/probe"
+          exec > >(tee out/boot-check.txt) 2>&1
+          avdmanager create avd --force \
+            -n rahyab_api33 \
+            -k "system-images;android-33;default;x86_64" \
+            --device "pixel_2" <<< "no"
+
+          "$ANDROID_HOME/emulator/emulator" \
+            -avd rahyab_api33 \
+            -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
+            -gpu swiftshader_indirect -accel on \
+            -netdelay none -netspeed full \
+            > "$RUNNER_TEMP/rahyab-emulator.log" 2>&1 &
+          emulator_pid=$!
+          echo "$emulator_pid" > out/emulator.pid
+
+          adb start-server
+          timeout 180 adb wait-for-device || { echo "ADB_WAIT_FOR_DEVICE_FAILED"; exit 1; }
+
+          deadline=$((SECONDS + 240))
+          boot=""
+          while (( SECONDS < deadline )); do
+            boot="$(timeout 8 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [[ "$boot" == "1" ]]; then
+              break
+            fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "EMULATOR_PROCESS_EXITED"
+              tail -n 80 "$RUNNER_TEMP/rahyab-emulator.log" || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+          [[ "$boot" == "1" ]] || {
+            echo "EMULATOR_BOOT_TIMEOUT"
+            tail -n 80 "$RUNNER_TEMP/rahyab-emulator.log" || true
+            exit 1
+          }
+
+          api="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
+          [[ "$api" == "33" ]] || {
+            echo "WRONG_ANDROID_API=$api"
+            exit 1
+          }
+
+          abi="$(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
+          [[ "$abi" == "x86_64" ]] || {
+            echo "WRONG_ANDROID_ABI=$abi"
+            exit 1
+          }
+
+          adb devices > out/adb-devices.txt
+          serial="$(awk 'NR > 1 && $2 == "device" {print $1; exit}' out/adb-devices.txt)"
+          [[ "$serial" == emulator-* ]] || {
+            echo "EMULATOR_SERIAL_NOT_FOUND"
+            exit 1
+          }
+          proxy_setting="$(adb -s "$serial" shell settings get global http_proxy | tr -d '\r' || true)"
+          case "$proxy_setting" in
+            ""|"null"|":0") proxy_state="not_configured" ;;
+            *) proxy_state="configured_value_redacted" ;;
+          esac
+          {
+            echo "BOOT_COMPLETED=$boot"
+            echo "ANDROID_API=$api"
+            echo "ANDROID_ABI=$abi"
+            echo "EMULATOR_SERIAL=$serial"
+            echo "GLOBAL_HTTP_PROXY=$proxy_state"
+          } > out/emulator-summary.txt
+          echo "AVD_BOOT_AND_DEVICE_CHECK_OK"
+
+      - name: Build independent probe APK
+        id: build
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/probe"
+          bash build.sh
+
+      - name: Install and run Android HTTPS acceptance probe
+        id: probe
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/probe"
+          bash run.sh
+
+      - name: Collect diagnostics even after failed steps
+        id: diagnostics
+        if: always()
+        timeout-minutes: 3
+        env:
+          PROBE_STEP_RESULTS: ${{ toJSON(steps) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/probe/out"
+          mkdir -p "$out"
+          phase_file="$GITHUB_WORKSPACE/probe/collector-phase.txt"
+          printf '%s\n' SHELL_CAPTURE > "$phase_file"
+          trap 'rc=$?; printf "COLLECTOR_EXIT=%s\n" "$rc" >> "$phase_file"' EXIT
+          emulog="$RUNNER_TEMP/rahyab-emulator.log"
+          if [[ -f "$emulog" ]]; then
+            cp "$emulog" "$out/emulator.log"
+          else
+            printf '%s\n' 'UNAVAILABLE: emulator was not launched' > "$out/emulator.log"
+          fi
+          adb_bin="$ANDROID_HOME/platform-tools/adb"
+          devices=""
+          if [[ -x "$adb_bin" ]]; then
+            devices="$(timeout 8 "$adb_bin" devices 2>&1)" || true
+          fi
+          serial="$(printf '%s\n' "$devices" | awk '$1 ~ /^emulator-[0-9]+$/ && $2 == "device" {print $1; exit}')"
+          capture() {
+            local name="$1" rc=0
+            shift
+            {
+              if [[ -z "$serial" ]]; then
+                echo "UNAVAILABLE: no online AVD"
+              else
+                timeout 12 "$adb_bin" -s "$serial" "$@" || rc=$?
+                echo "ADB_EXIT=$rc"
+              fi
+            } > "$out/$name" 2>&1
+          }
+          capture android-connectivity.txt shell dumpsys connectivity &
+          capture android-dns.txt shell dumpsys dnsresolver &
+          capture android-netd.txt shell dumpsys netd &
+          capture android-ipv4-route.txt shell ip -4 route show table all &
+          capture android-ipv6-route.txt shell ip -6 route show table all &
+          capture android-routing-rules.txt shell ip rule show &
+          capture android-network-logcat.txt logcat -d -b main -b system -t 2000 -v threadtime NetworkMonitor:V DnsResolver:V resolv:V ConnectivityService:I '*:S' &
+          capture android-boot-state.txt shell getprop sys.boot_completed &
+          wait || true
+          if [[ ! -s "$out/probe-result.txt" ]]; then
+            printf '%s\n' 'UNAVAILABLE: Android instrumentation produced no output; see job-summary.json' > "$out/probe-result.txt"
+          fi
+          python3 - "$out" <<'PYJSON'
+          import hashlib, json, os, platform, shutil, sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          phase = out.parent/"collector-phase.txt"
+          phase.write_text("STEP_JSON_PARSE\n")
+          step_order = ("source","offline","host","sdk","kvm","boot","build","probe")
+          loaded = json.loads(os.environ["PROBE_STEP_RESULTS"])
+          if not isinstance(loaded, dict) or any(
+              k in loaded and (not isinstance(loaded[k], dict)
+              or loaded[k].get("outcome") not in {"success","failure","cancelled","skipped"})
+              for k in step_order
+          ):
+              raise ValueError("invalid step results schema")
+          steps = {k:loaded[k]["outcome"] for k in step_order if k in loaded}
+          phase.write_text("COLLECTOR_BUILD\n")
+          (out/"python-version.txt").write_text(platform.python_version()+"\n")
+          failed = next((s for s in ("source","offline","host","sdk","kvm","boot","build","probe") if steps.get(s) in {"failure","cancelled"}), None)
+          causes = {"source":"SOURCE_FETCH_FAILED","offline":"OFFLINE_FIXTURE_FAILED",
+                    "host":"HOST_DIAGNOSTIC_COMMAND_FAILED","sdk":"ANDROID_SDK_SETUP_FAILED",
+                    "kvm":"KVM_ACCELERATION_FAILED","boot":"ANDROID_BOOT_OR_DEVICE_CHECK_FAILED",
+                    "build":"APK_BUILD_FAILED","probe":"ANDROID_PROBE_STEP_FAILED"}
+          probe_file = out/"probe-summary.json"
+          probe = None
+          invalid_probe_summary = False
+          if probe_file.is_file():
+              try:
+                  probe = json.loads(probe_file.read_text())
+                  if not isinstance(probe, dict) or probe.get("gate") not in {"PASS","FAIL"}:
+                      raise ValueError()
+              except (ValueError, UnicodeError, OSError, TypeError):
+                  probe = None
+                  invalid_probe_summary = True
+          evidence = {"run_id":os.environ.get("GITHUB_RUN_ID"),"run_attempt":os.environ.get("GITHUB_RUN_ATTEMPT"),
+                      "revision":os.environ.get("GITHUB_SHA"),"python_version":platform.python_version(),"steps":steps,"failed_stage":failed,
+                      "category":("infrastructure" if failed not in (None,"probe") else
+                                  "android_probe" if failed == "probe" else None),
+                      "reason":causes.get(failed),"probe":probe}
+          if failed == "probe" and probe and probe.get("reasons"):
+              evidence["reason"] = probe.get("reason") or probe["reasons"][0]
+              evidence["category"] = "infrastructure" if probe.get("failure_stage") == "preflight" else "android_probe"
+          stage_evidence = {
+              "kvm": ("kvm-check.txt", ("KVM_DEVICE_MISSING", "KVM_NOT_ACCESSIBLE")),
+              "boot": ("boot-check.txt", ("ADB_WAIT_FOR_DEVICE_FAILED", "EMULATOR_PROCESS_EXITED",
+                       "EMULATOR_BOOT_TIMEOUT", "WRONG_ANDROID_API", "WRONG_ANDROID_ABI",
+                       "EMULATOR_SERIAL_NOT_FOUND")),
+          }
+          if failed in stage_evidence:
+              name, markers = stage_evidence[failed]
+              if (out/name).exists():
+                  log = (out/name).read_text(errors="replace")
+                  evidence["reason"] = next((marker for marker in markers if marker in log), evidence["reason"])
+          evidence["status"] = ("PASS" if not failed and all(steps.get(k) == "success" for k in step_order)
+                               and probe and probe.get("gate") == "PASS"
+                               and probe.get("classification") == "DIRECT_PASS"
+                               and probe.get("reasons") == [] and probe.get("reason") is None else "FAIL")
+          if invalid_probe_summary and failed in (None, "probe"):
+              evidence.update(status="FAIL", reason="PROBE_SUMMARY_INVALID", failed_stage="probe",
+                              category="android_probe")
+          if evidence["status"] == "FAIL" and not evidence["reason"]:
+              evidence.update(reason="NO_VERIFIED_ANDROID_PROBE_RESULT", failed_stage="probe",
+                              category="android_probe")
+          (out/"job-summary.json").write_text(json.dumps(evidence,indent=2,ensure_ascii=False)+"\n")
+          # Copy only this allowlist; outputs/packaging directories cannot leak APKs.
+          expected = {
+              "source-revision.txt": "source", "source-fetch.txt": "source",
+              "offline-tests.txt": "offline", "python-version.txt": "diagnostics",
+              "host-network.txt": "host", "sdk-install-receipt.txt": "sdk",
+              "kvm-check.txt": "kvm", "emulator.log": "boot", "boot-check.txt": "boot",
+              "emulator-summary.txt": "boot", "build-receipt.txt": "build",
+              "apk-sha256.txt": "build", "probe-result.txt": "probe", "probe-summary.json": "probe",
+              "android-connectivity.txt": "diagnostics", "android-dns.txt": "diagnostics",
+              "android-netd.txt": "diagnostics", "android-ipv4-route.txt": "diagnostics",
+              "android-ipv6-route.txt": "diagnostics", "android-routing-rules.txt": "diagnostics",
+              "android-network-logcat.txt": "diagnostics", "android-boot-state.txt": "diagnostics",
+              "job-summary.json": "diagnostics", "artifact-manifest.json": "diagnostics",
+          }
+          stage_dir = out.parent/"artifact"
+          stage_dir.mkdir(exist_ok=False)
+          records = []
+          for name, producer in expected.items():
+              if name == "artifact-manifest.json":
+                  records.append({"name": name, "status": "PRESENT", "producer_stage": producer,
+                                  "reason": None})
+                  continue
+              original = out/name
+              target = stage_dir/name
+              raw = original.read_bytes() if original.is_file() else b""
+              first = raw.split(b"\n", 1)[0].decode("utf-8", "replace")
+              outcome = steps.get(producer)
+              reason = None
+              if not raw.strip() or first.startswith("UNAVAILABLE:") or name=="probe-summary.json" and invalid_probe_summary:
+                  if first.startswith("UNAVAILABLE: no online AVD"):
+                      reason = "NO_ONLINE_AVD"
+                  elif name == "probe-summary.json" and invalid_probe_summary:
+                      reason = "PROBE_SUMMARY_INVALID"
+                  elif first.startswith("UNAVAILABLE: emulator was not launched"):
+                      reason = "EMULATOR_NOT_LAUNCHED"
+                  elif first.startswith("UNAVAILABLE: Android instrumentation"):
+                      reason = "NO_INSTRUMENTATION_OUTPUT"
+                  elif outcome == "skipped" or failed and producer != "diagnostics" and outcome is None:
+                      reason = "PRODUCER_SKIPPED"
+                  elif outcome in {"failure", "cancelled"}:
+                      reason = "PRODUCER_" + outcome.upper()
+                  else:
+                      reason = "FILE_MISSING_OR_EMPTY"
+              elif producer == "diagnostics" and name.startswith("android-") and any(
+                  line.startswith(b"ADB_EXIT=") and line != b"ADB_EXIT=0" for line in raw.splitlines()
+              ):
+                  reason = "ADB_COLLECTION_FAILED"
+              record = {"name": name, "status": "UNAVAILABLE" if reason else "PRESENT",
+                        "producer_stage": producer, "producer_outcome": outcome,
+                        "reason": reason}
+              if reason:
+                  record.update(stopped_at=evidence["failed_stage"], stop_reason=evidence["reason"])
+                  if name.endswith(".json"):
+                      target.write_text(json.dumps(record, indent=2)+"\n")
+                  else:
+                      placeholder = ("UNAVAILABLE: "+reason+"; producer="+producer+
+                                     "; stopped_at="+str(record["stopped_at"])+
+                                     "; stop_reason="+str(record["stop_reason"])+"\n")
+                      if raw.strip() and not first.startswith("UNAVAILABLE:"):
+                          placeholder += "Partial diagnostic output follows:\n"+raw.decode("utf-8","replace")
+                      target.write_text(placeholder)
+              else:
+                  shutil.copyfile(original, target)
+              record["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+              records.append(record)
+          unavailable = [r["name"] for r in records if r["status"] == "UNAVAILABLE"]
+          evidence["artifact_evidence"] = "COMPLETE" if not unavailable else "PARTIAL"
+          evidence["unavailable_files"] = unavailable
+          if evidence["status"] == "PASS" and unavailable:
+              evidence.update(status="FAIL", reason="ARTIFACT_EVIDENCE_INCOMPLETE",
+                              failed_stage="diagnostics", category="infrastructure")
+              for r in records:
+                  if r["status"] != "UNAVAILABLE":
+                      continue
+                  r.update(stopped_at="diagnostics", stop_reason=evidence["reason"])
+                  target = stage_dir/r["name"]
+                  if target.suffix == ".json":
+                      body = json.loads(target.read_text())
+                      body.update(stopped_at=r["stopped_at"], stop_reason=r["stop_reason"])
+                      target.write_text(json.dumps(body, indent=2)+"\n")
+                  else:
+                      head, tail = target.read_text().split("\n", 1)
+                      head = head.split("; stopped_at=", 1)[0]
+                      target.write_text(head+"; stopped_at=diagnostics; stop_reason="+r["stop_reason"]+"\n"+tail)
+                  r["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+          job_summary = stage_dir/"job-summary.json"
+          job_summary.write_text(json.dumps(evidence,indent=2,ensure_ascii=False)+"\n")
+          next(r for r in records if r["name"] == "job-summary.json")["sha256"] = hashlib.sha256(job_summary.read_bytes()).hexdigest()
+          artifact = {"run_id": evidence["run_id"], "failed_stage": evidence["failed_stage"],
+                      "stop_reason": evidence["reason"], "files": records}
+          phase.write_text("MANIFEST_WRITE\n")
+          (stage_dir/"artifact-manifest.json").write_text(json.dumps(artifact,indent=2)+"\n")
+          assert set(p.name for p in stage_dir.iterdir()) == set(expected)
+          assert all((stage_dir/name).is_file() and (stage_dir/name).stat().st_size for name in expected)
+          phase.write_text("COMPLETE\n")
+          PYJSON
+
+      - name: Collect emergency diagnostics after collector failure
+        id: emergency
+        if: always() && steps.diagnostics.outcome != 'success'
+        timeout-minutes: 3
+        env:
+          PRIMARY_COLLECTOR_OUTCOME: ${{ steps.diagnostics.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_WORKSPACE/probe" <<'PYEMERGENCY'
+          import hashlib, json, os, platform, sys
+          from pathlib import Path
+          probe = Path(sys.argv[1])
+          stage = probe/"artifact-emergency"
+          stage.mkdir(parents=True, exist_ok=False)
+          phase_file = probe/"collector-phase.txt"
+          lines = phase_file.read_text(errors="replace").splitlines() if phase_file.is_file() else []
+          phase = lines[0] if lines else "UNKNOWN"
+          reasons = {"STEP_JSON_PARSE": "COLLECTOR_STEP_JSON_INVALID",
+                     "MANIFEST_WRITE": "COLLECTOR_MANIFEST_WRITE_OR_VALIDATION_FAILED",
+                     "COLLECTOR_BUILD": "COLLECTOR_ASSEMBLY_FAILED",
+                     "SHELL_CAPTURE": "COLLECTOR_CAPTURE_FAILED"}
+          cause = reasons.get(phase, "PRIMARY_COLLECTOR_FAILED")
+          primary_exit = next((x.split("=", 1)[1] for x in lines if x.startswith("COLLECTOR_EXIT=")), None)
+          expected = {
+              "source-revision.txt": "source", "source-fetch.txt": "source",
+              "offline-tests.txt": "offline", "python-version.txt": "diagnostics",
+              "host-network.txt": "host", "sdk-install-receipt.txt": "sdk",
+              "kvm-check.txt": "kvm", "emulator.log": "boot", "boot-check.txt": "boot",
+              "emulator-summary.txt": "boot", "build-receipt.txt": "build",
+              "apk-sha256.txt": "build", "probe-result.txt": "probe", "probe-summary.json": "probe",
+              "android-connectivity.txt": "diagnostics", "android-dns.txt": "diagnostics",
+              "android-netd.txt": "diagnostics", "android-ipv4-route.txt": "diagnostics",
+              "android-ipv6-route.txt": "diagnostics", "android-routing-rules.txt": "diagnostics",
+              "android-network-logcat.txt": "diagnostics", "android-boot-state.txt": "diagnostics",
+              "job-summary.json": "diagnostics", "artifact-manifest.json": "diagnostics",
+          }
+          records = []
+          summary = {"status":"FAIL", "reason":cause, "failed_stage":"diagnostics",
+                     "category":"infrastructure", "collector":"emergency", "collector_phase":phase,
+                     "primary_exit":primary_exit, "primary_outcome":os.environ.get("PRIMARY_COLLECTOR_OUTCOME"),
+                     "python_version":platform.python_version(), "run_id":os.environ.get("GITHUB_RUN_ID"),
+                     "revision":os.environ.get("GITHUB_SHA")}
+          for name, producer in expected.items():
+              if name in {"artifact-manifest.json","job-summary.json"}:
+                  continue
+              target = stage/name
+              src = probe/"out"/name
+              try:
+                  data = src.read_bytes() if src.is_file() and not src.is_symlink() else b""
+              except OSError:
+                  data = b""
+              if name == "python-version.txt":
+                  data = (platform.python_version()+"\n").encode()
+              if name == "emulator.log" and (not data or data.startswith(b"UNAVAILABLE:")):
+                  path = Path(os.environ["RUNNER_TEMP"])/"rahyab-emulator.log"
+                  try:
+                      if path.is_file() and not path.is_symlink():
+                          data = path.read_bytes()
+                  except OSError:
+                      pass
+              invalid = (not data.strip() or data.startswith(b"UNAVAILABLE:")
+                         or any(line.startswith(b"ADB_EXIT=") and line != b"ADB_EXIT=0" for line in data.splitlines()))
+              if name == "probe-summary.json" and not invalid:
+                  try:
+                      decoded = json.loads(data)
+                      invalid = not isinstance(decoded, dict) or decoded.get("gate") not in {"PASS","FAIL"}
+                  except (ValueError, UnicodeError):
+                      invalid = True
+              r = {"name":name, "producer_stage":producer, "status":"UNAVAILABLE" if invalid else "PRESENT",
+                   "reason":"NO_VALID_RECOVERABLE_OUTPUT" if invalid else None}
+              if invalid:
+                  r.update(stopped_at="diagnostics", stop_reason=cause)
+                  if target.suffix == ".json":
+                      data = (json.dumps(r,indent=2)+"\n").encode()
+                  else:
+                      note = ("UNAVAILABLE: NO_VALID_RECOVERABLE_OUTPUT; producer="+producer
+                              +"; stopped_at=diagnostics; stop_reason="+cause+"\n").encode()
+                      data = note+(data if data.strip() and not data.startswith(b"UNAVAILABLE:") else b"")
+              target.write_bytes(data)
+              r["sha256"] = hashlib.sha256(data).hexdigest()
+              records.append(r)
+          summary["unavailable_files"] = [r["name"] for r in records if r["status"]=="UNAVAILABLE"]
+          summary["artifact_evidence"] = "PARTIAL" if summary["unavailable_files"] else "COMPLETE"
+          combined = (json.dumps(summary,indent=2)+"\n").encode()
+          (stage/"job-summary.json").write_bytes(combined)
+          records.append({"name":"job-summary.json","producer_stage":"diagnostics","status":"PRESENT",
+                          "reason":None,"sha256":hashlib.sha256(combined).hexdigest()})
+          records.append({"name":"artifact-manifest.json","producer_stage":"diagnostics","status":"PRESENT","reason":None})
+          (stage/"artifact-manifest.json").write_text(json.dumps(
+              {"run_id":summary["run_id"],"failed_stage":"diagnostics","stop_reason":cause,
+               "files":records},indent=2)+"\n")
+          assert set(p.name for p in stage.iterdir()) == set(expected)
+          assert all((stage/name).is_file() and (stage/name).stat().st_size for name in expected)
+          PYEMERGENCY
+
+      - name: Upload diagnostics for this public test
+        if: always() && (steps.diagnostics.outcome == 'success' || steps.emergency.outcome == 'success')
+        timeout-minutes: 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rahyab-android-network-probe-${{ github.run_id }}
+          path: ${{ steps.diagnostics.outcome == 'success' && 'probe/artifact/' || 'probe/artifact-emergency/' }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Require complete evidence for a successful probe
+        if: always() && steps.diagnostics.outcome == 'success'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_WORKSPACE/probe/artifact/job-summary.json" <<'PYJSON'
+          import json, sys
+          from pathlib import Path
+          job = json.loads(Path(sys.argv[1]).read_text())
+          if job["reason"] == "ARTIFACT_EVIDENCE_INCOMPLETE":
+              print("ARTIFACT_EVIDENCE_INCOMPLETE: " + ", ".join(job["unavailable_files"]))
+              raise SystemExit(1)
+          PYJSON
