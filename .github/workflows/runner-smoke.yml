@@ -277,67 +277,39 @@ jobs:
             fi
             sleep 1
           done
-          if [[ "$selected" -ne 1 ]]; then
-            echo "SAF_PICKER_FILE_NOT_FOUND"
-            python3 - "$picker_xml" <<'PY'
+          test "$selected" -eq 1 || { echo "SAF_PICKER_FILE_NOT_FOUND"; exit 1; }
+
+          result=0
+          for i in $(seq 1 30); do
+            timeout 10 adb shell uiautomator dump /sdcard/result.xml >/dev/null 2>&1 || true
+            timeout 5 adb shell cat /sdcard/result.xml 2>/dev/null | tr -d '\r' > "$RUNNER_TEMP/result.xml" || true
+            ui_text="$(python3 - "$RUNNER_TEMP/result.xml" <<'PY'
           import sys, xml.etree.ElementTree as ET
           try: root=ET.parse(sys.argv[1]).getroot()
-          except Exception as e: print("UI_XML_ERROR",type(e).__name__); raise SystemExit(0)
+          except Exception: raise SystemExit(1)
           for n in root.iter("node"):
               t=n.attrib.get("text") or n.attrib.get("content-desc")
-              if t: print("UI_TEXT="+t)
-          PY
-            exit 1
-          fi
-
-          confirmed=0
-          for i in $(seq 1 20); do
-            timeout 10 adb shell uiautomator dump /sdcard/after-select.xml >/dev/null 2>&1 || true
-            timeout 5 adb shell cat /sdcard/after-select.xml 2>/dev/null | tr -d '\r' > "$RUNNER_TEMP/after-select.xml" || true
-            action_coords="$(python3 - "$RUNNER_TEMP/after-select.xml" <<'PY'
-          import sys, re, xml.etree.ElementTree as ET
-          try: root=ET.parse(sys.argv[1]).getroot()
-          except Exception: raise SystemExit(1)
-          actions={"Open","Select","Use this file"}
-          for n in root.iter("node"):
-              label=n.attrib.get("text") or n.attrib.get("content-desc") or ""
-              if label in actions:
-                  m=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",n.attrib.get("bounds",""))
-                  if m:
-                      x1,y1,x2,y2=map(int,m.groups())
-                      print((x1+x2)//2,(y1+y2)//2)
-                      raise SystemExit(0)
-          raise SystemExit(1)
+              if t: print(t)
           PY
             )" || true
-            logs="$(adb logcat -d -s SAF_CONTROL:I SAF_CONTROL:E 2>/dev/null || true)"
-            if grep -q "SAF_RESULT=PASS" <<< "$logs"; then confirmed=1; break; fi
-            if [[ -n "$action_coords" ]]; then
-              read -r ax ay <<< "$action_coords"
-              echo "SAF_PICKER_CONFIRM_ACTION=$ax,$ay"
-              adb shell input tap "$ax" "$ay"
-              sleep 2
+            if grep -q "SAF PASS" <<< "$ui_text"; then
+              result=1
+              break
+            fi
+            if grep -q "SAF FAIL" <<< "$ui_text"; then
+              echo "$ui_text"
+              exit 1
             fi
             sleep 1
           done
-          logs="$(adb logcat -d -s SAF_CONTROL:I SAF_CONTROL:E 2>/dev/null || true)"
-          echo "$logs"
-          if [[ "$confirmed" -ne 1 ]] && ! grep -q "SAF_RESULT=PASS" <<< "$logs"; then
-            echo "SAF_CALLBACK_NOT_RECEIVED"
-            adb shell dumpsys activity activities | grep -E "mResumedActivity|topResumedActivity" || true
-            python3 - "$RUNNER_TEMP/after-select.xml" <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          try: root=ET.parse(sys.argv[1]).getroot()
-          except Exception as e: print("UI_XML_ERROR",type(e).__name__); raise SystemExit(0)
-          for n in root.iter("node"):
-              t=n.attrib.get("text") or n.attrib.get("content-desc")
-              if t: print("UI_TEXT="+t)
-          PY
-            exit 1
-          fi
-          ACTUAL_SHA="$(sed -n 's/.*SAF_SHA256=//p' <<< "$logs" | tail -n 1)"
-          ACTUAL_BYTES="$(sed -n 's/.*SAF_READ_BYTES=//p' <<< "$logs" | tail -n 1)"
-          ACTUAL_SCHEME="$(sed -n 's/.*SAF_URI_SCHEME=//p' <<< "$logs" | tail -n 1)"
+          echo "SAF_CONTROL_APP_RESULT_BEGIN"
+          echo "$ui_text"
+          echo "SAF_CONTROL_APP_RESULT_END"
+          [[ "$result" -eq 1 ]] || { echo "SAF_RESULT_VIEW_NOT_RECEIVED"; exit 1; }
+
+          ACTUAL_SHA="$(sed -n 's/^sha256=//p' <<< "$ui_text" | tail -n 1)"
+          ACTUAL_BYTES="$(sed -n 's/^bytes=//p' <<< "$ui_text" | tail -n 1)"
+          ACTUAL_SCHEME="$(sed -n 's/^scheme=//p' <<< "$ui_text" | tail -n 1)"
           [[ "$ACTUAL_SHA" == "$EXPECTED_FIXTURE_SHA256" ]]
           [[ "$ACTUAL_BYTES" == "$EXPECTED_FIXTURE_BYTES" ]]
           [[ "$ACTUAL_SCHEME" == "content" ]]
