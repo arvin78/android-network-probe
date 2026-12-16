@@ -129,6 +129,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/saf-src/com/example/safcontrol" "$RUNNER_TEMP/saf-classes" "$RUNNER_TEMP/saf-dex"
           cat > "$RUNNER_TEMP/AndroidManifest.xml" <<'XML'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.safcontrol">
+  <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="33"/>
             <application android:label="SAF Control" android:theme="@android:style/Theme.Material.Light.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
@@ -162,7 +163,7 @@ jobs:
               setContentView(view);
               Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
               intent.addCategory(Intent.CATEGORY_OPENABLE);
-              intent.setType("text/csv");
+              intent.setType("*/*");
               Uri initial = DocumentsContract.buildDocumentUri(
                 "com.android.externalstorage.documents", "primary:Download");
               intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial);
