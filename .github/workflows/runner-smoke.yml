@@ -37,7 +37,12 @@ jobs:
           set -euo pipefail
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           test -x "$SDKMANAGER"
+          set +e
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null
+          license_rc=("${PIPESTATUS[@]}")
+          set -e
+          echo "SDK_LICENSES_EXIT=${license_rc[1]}"
+          test "${license_rc[1]}" -eq 0
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
             "platform-tools" \
             "platforms;android-33" \
