@@ -14,7 +14,7 @@ jobs:
   runner-smoke:
     name: Ubuntu 24.04 runner and KVM diagnostic
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
       - name: Prove runner allocation
         shell: bash
@@ -30,20 +30,46 @@ jobs:
           echo "DISK:"
           df -h "$GITHUB_WORKSPACE"
 
-      - name: Diagnose Android virtualization prerequisites
+      - name: Diagnose and repair ephemeral KVM permissions
         shell: bash
         run: |
           set -u
-          if [[ -c /dev/kvm ]]; then
-            echo "KVM_DEVICE=PRESENT"
-          else
+          echo "IDENTITY:"
+          id
+          echo "KVM_BEFORE:"
+          ls -l /dev/kvm || true
+          stat -c 'KVM_MODE=%a KVM_OWNER=%U KVM_GROUP=%G' /dev/kvm 2>&1 || true
+          getent group kvm || true
+          if [[ ! -c /dev/kvm ]]; then
             echo "KVM_DEVICE=MISSING"
+            exit 0
           fi
-          if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
-            echo "KVM_ACCESS=PASS"
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            echo "KVM_ACCESS_BEFORE=PASS"
           else
-            echo "KVM_ACCESS=FAIL"
+            echo "KVM_ACCESS_BEFORE=FAIL"
+            if sudo -n true 2>/dev/null; then
+              echo "SUDO_NOPASSWD=PASS"
+              sudo -n chmod 0666 /dev/kvm
+              echo "KVM_CHMOD_EXIT=$?"
+            else
+              echo "SUDO_NOPASSWD=FAIL"
+              echo "KVM_CHMOD=NOT_RUN"
+            fi
           fi
+          ls -l /dev/kvm || true
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            echo "KVM_ACCESS_AFTER=PASS"
+          else
+            echo "KVM_ACCESS_AFTER=FAIL"
+          fi
+          echo "ANDROID_HOME=${ANDROID_HOME:-UNSET}"
+          for candidate in /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager /usr/local/lib/android/sdk/cmdline-tools/bin/sdkmanager; do
+            if [[ -x "$candidate" ]]; then
+              echo "SDKMANAGER_PATH=$candidate"
+              break
+            fi
+          done
           if [[ -x /usr/local/lib/android/sdk/emulator/emulator ]]; then
             echo "ANDROID_EMULATOR=PRESENT"
             /usr/local/lib/android/sdk/emulator/emulator -accel-check || true
