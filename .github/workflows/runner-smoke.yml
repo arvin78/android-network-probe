@@ -61,28 +61,52 @@ jobs:
           echo "no" | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
             --force --name saf-api33 --package "system-images;android-33;default;x86_64" --device pixel_2
           "$ANDROID_HOME/emulator/emulator" -avd saf-api33 -port 5554 \
-            -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-            -gpu swiftshader_indirect -accel on -cores 4 -memory 4096 \
+            -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -accel on -cores 4 -memory 4096 -verbose \
             > "$RUNNER_TEMP/saf-emulator.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/saf-emulator.pid"
+          EMULATOR_PID=$!
+          echo "$EMULATOR_PID" > "$RUNNER_TEMP/saf-emulator.pid"
           adb start-server
-          adb wait-for-device
+          set +e
+          timeout 120 adb wait-for-device
+          wait_rc=$?
+          set -e
+          echo "ADB_WAIT_EXIT=$wait_rc"
+          if [[ "$wait_rc" -ne 0 ]]; then
+            echo "ADB_WAIT_FOR_DEVICE_FAILED"
+            tail -n 160 "$RUNNER_TEMP/saf-emulator.log" || true
+            exit 1
+          fi
           ready=0
           for i in $(seq 1 180); do
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              echo "EMULATOR_PROCESS_EXITED"
+              tail -n 160 "$RUNNER_TEMP/saf-emulator.log" || true
+              exit 1
+            fi
             boot="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
-            unlocked="$(adb shell cmd user is-user-unlocked 0 2>/dev/null | tr -d '\r' || true)"
-            if [[ "$boot" == "1" && "$unlocked" == "true" ]]; then
+            user_dump="$(adb shell dumpsys user 2>/dev/null | tr -d '\r' || true)"
+            if [[ "$boot" == "1" ]] && grep -q "RUNNING_UNLOCKED" <<< "$user_dump"; then
               ready=1
               break
             fi
+            if (( i % 20 == 0 )); then
+              echo "BOOT_POLL=$i BOOT_COMPLETED=$boot"
+              grep -E "UserInfo\{|State:|RUNNING_" <<< "$user_dump" | tail -n 12 || true
+            fi
             sleep 3
           done
-          test "$ready" -eq 1 || { tail -n 120 "$RUNNER_TEMP/saf-emulator.log"; exit 1; }
+          if [[ "$ready" -ne 1 ]]; then
+            echo "ANDROID_USER_UNLOCK_TIMEOUT"
+            adb shell getprop ro.build.version.sdk || true
+            adb shell dumpsys user | tail -n 120 || true
+            tail -n 160 "$RUNNER_TEMP/saf-emulator.log" || true
+            exit 1
+          fi
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "33"
-          adb shell dumpsys user | grep -q "RUNNING_UNLOCKED"
+          adb shell pm list packages | grep -i documentsui
           echo "ANDROID_API=33"
           echo "ANDROID_USER=RUNNING_UNLOCKED"
-          adb shell pm list packages | grep -i documentsui
           echo "ANDROID_AVD_BOOT=PASS"
 
       - name: Build independent SAF-only control application
