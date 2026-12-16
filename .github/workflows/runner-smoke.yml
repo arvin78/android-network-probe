@@ -250,37 +250,27 @@ jobs:
           set -euo pipefail
           picker_xml="$RUNNER_TEMP/picker.xml"
           selected=0
-          for i in $(seq 1 90); do
-            adb shell uiautomator dump /sdcard/picker.xml >/dev/null 2>&1 || true
-            adb shell cat /sdcard/picker.xml 2>/dev/null | tr -d '\r' > "$picker_xml" || true
-            if python3 - "$picker_xml" <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          p=sys.argv[1]
-          try: root=ET.parse(p).getroot()
+          for i in $(seq 1 60); do
+            timeout 10 adb shell uiautomator dump /sdcard/picker.xml >/dev/null 2>&1 || true
+            timeout 5 adb shell cat /sdcard/picker.xml 2>/dev/null | tr -d '\r' > "$picker_xml" || true
+            coords="$(python3 - "$picker_xml" <<'PY'
+          import sys, re, xml.etree.ElementTree as ET
+          try: root=ET.parse(sys.argv[1]).getroot()
           except Exception: raise SystemExit(1)
           for n in root.iter("node"):
               if n.attrib.get("text")=="saf-fixture.csv" or n.attrib.get("content-desc")=="saf-fixture.csv":
-                  b=n.attrib.get("bounds","")
-                  import re
-                  m=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",b)
+                  m=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",n.attrib.get("bounds",""))
                   if m:
                       x1,y1,x2,y2=map(int,m.groups())
                       print((x1+x2)//2,(y1+y2)//2)
                       raise SystemExit(0)
           raise SystemExit(1)
           PY
-            then
-              coords="$(python3 - "$picker_xml" <<'PY'
-          import sys, xml.etree.ElementTree as ET, re
-          root=ET.parse(sys.argv[1]).getroot()
-          for n in root.iter("node"):
-              if n.attrib.get("text")=="saf-fixture.csv" or n.attrib.get("content-desc")=="saf-fixture.csv":
-                  m=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",n.attrib.get("bounds",""))
-                  if m:
-                      x1,y1,x2,y2=map(int,m.groups()); print((x1+x2)//2,(y1+y2)//2); break
-          PY
-              )"
+            )" || true
+            if [[ -n "$coords" ]]; then
               read -r x y <<< "$coords"
+              echo "SAF_FILE_NODE_FOUND=PASS"
+              echo "SAF_FILE_TAP=$x,$y"
               adb shell input tap "$x" "$y"
               selected=1
               break
@@ -289,18 +279,62 @@ jobs:
           done
           if [[ "$selected" -ne 1 ]]; then
             echo "SAF_PICKER_FILE_NOT_FOUND"
-            head -c 12000 "$picker_xml" || true
+            python3 - "$picker_xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          try: root=ET.parse(sys.argv[1]).getroot()
+          except Exception as e: print("UI_XML_ERROR",type(e).__name__); raise SystemExit(0)
+          for n in root.iter("node"):
+              t=n.attrib.get("text") or n.attrib.get("content-desc")
+              if t: print("UI_TEXT="+t)
+          PY
             exit 1
           fi
-          result=0
-          for i in $(seq 1 30); do
+
+          confirmed=0
+          for i in $(seq 1 20); do
+            timeout 10 adb shell uiautomator dump /sdcard/after-select.xml >/dev/null 2>&1 || true
+            timeout 5 adb shell cat /sdcard/after-select.xml 2>/dev/null | tr -d '\r' > "$RUNNER_TEMP/after-select.xml" || true
+            action_coords="$(python3 - "$RUNNER_TEMP/after-select.xml" <<'PY'
+          import sys, re, xml.etree.ElementTree as ET
+          try: root=ET.parse(sys.argv[1]).getroot()
+          except Exception: raise SystemExit(1)
+          actions={"Open","Select","Use this file"}
+          for n in root.iter("node"):
+              label=n.attrib.get("text") or n.attrib.get("content-desc") or ""
+              if label in actions:
+                  m=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",n.attrib.get("bounds",""))
+                  if m:
+                      x1,y1,x2,y2=map(int,m.groups())
+                      print((x1+x2)//2,(y1+y2)//2)
+                      raise SystemExit(0)
+          raise SystemExit(1)
+          PY
+            )" || true
             logs="$(adb logcat -d -s SAF_CONTROL:I SAF_CONTROL:E 2>/dev/null || true)"
-            if grep -q "SAF_RESULT=PASS" <<< "$logs"; then result=1; break; fi
-            if grep -q "SAF_RESULT=FAIL" <<< "$logs"; then echo "$logs"; exit 1; fi
+            if grep -q "SAF_RESULT=PASS" <<< "$logs"; then confirmed=1; break; fi
+            if [[ -n "$action_coords" ]]; then
+              read -r ax ay <<< "$action_coords"
+              echo "SAF_PICKER_CONFIRM_ACTION=$ax,$ay"
+              adb shell input tap "$ax" "$ay"
+              sleep 2
+            fi
             sleep 1
           done
+          logs="$(adb logcat -d -s SAF_CONTROL:I SAF_CONTROL:E 2>/dev/null || true)"
           echo "$logs"
-          [[ "$result" -eq 1 ]]
+          if [[ "$confirmed" -ne 1 ]] && ! grep -q "SAF_RESULT=PASS" <<< "$logs"; then
+            echo "SAF_CALLBACK_NOT_RECEIVED"
+            adb shell dumpsys activity activities | grep -E "mResumedActivity|topResumedActivity" || true
+            python3 - "$RUNNER_TEMP/after-select.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          try: root=ET.parse(sys.argv[1]).getroot()
+          except Exception as e: print("UI_XML_ERROR",type(e).__name__); raise SystemExit(0)
+          for n in root.iter("node"):
+              t=n.attrib.get("text") or n.attrib.get("content-desc")
+              if t: print("UI_TEXT="+t)
+          PY
+            exit 1
+          fi
           ACTUAL_SHA="$(sed -n 's/.*SAF_SHA256=//p' <<< "$logs" | tail -n 1)"
           ACTUAL_BYTES="$(sed -n 's/.*SAF_READ_BYTES=//p' <<< "$logs" | tail -n 1)"
           ACTUAL_SCHEME="$(sed -n 's/.*SAF_URI_SCHEME=//p' <<< "$logs" | tail -n 1)"
