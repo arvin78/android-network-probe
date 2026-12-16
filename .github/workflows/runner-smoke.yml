@@ -195,7 +195,7 @@ jobs:
                 Log.i(TAG, "SAF_READ_BYTES=" + count);
                 Log.i(TAG, "SAF_SHA256=" + hex);
                 Log.i(TAG, "SAF_RESULT=PASS");
-                view.setText("SAF PASS\nbytes=" + count + "\nsha256=" + hex);
+                view.setText("SAF PASS\nbytes=" + count + "\nsha256=" + hex + "\nscheme=" + uri.getScheme());
               } catch (Exception e) {
                 Log.e(TAG, "SAF_RESULT=FAIL:" + e.getClass().getSimpleName(), e);
                 view.setText("SAF FAIL: " + e.getClass().getSimpleName());
