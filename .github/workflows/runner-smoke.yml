@@ -1,0 +1,53 @@
+name: Free GitHub Runner Smoke
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/runner-smoke.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  runner-smoke:
+    name: Ubuntu 24.04 runner and KVM diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Prove runner allocation
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RUNNER_ALLOCATION=PASS"
+          echo "RUNNER_OS=$RUNNER_OS"
+          echo "RUNNER_ARCH=$RUNNER_ARCH"
+          uname -a
+          echo "CPU_COUNT=$(nproc)"
+          echo "MEMORY:"
+          awk '/MemTotal|MemAvailable/ {print}' /proc/meminfo
+          echo "DISK:"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Diagnose Android virtualization prerequisites
+        shell: bash
+        run: |
+          set -u
+          if [[ -c /dev/kvm ]]; then
+            echo "KVM_DEVICE=PRESENT"
+          else
+            echo "KVM_DEVICE=MISSING"
+          fi
+          if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
+            echo "KVM_ACCESS=PASS"
+          else
+            echo "KVM_ACCESS=FAIL"
+          fi
+          if [[ -x /usr/local/lib/android/sdk/emulator/emulator ]]; then
+            echo "ANDROID_EMULATOR=PRESENT"
+            /usr/local/lib/android/sdk/emulator/emulator -accel-check || true
+          else
+            echo "ANDROID_EMULATOR=NOT_PREINSTALLED"
+          fi
+          echo "KVM_DIAGNOSTIC_COMPLETE=1"
