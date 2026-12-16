@@ -11,69 +11,262 @@ on:
 permissions: {}
 
 jobs:
-  runner-smoke:
-    name: Ubuntu 24.04 runner and KVM diagnostic
+  saf-control:
+    name: Android 13 API 33 standard SAF picker control
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 25
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
-      - name: Prove runner allocation
+      - name: Enable ephemeral runner KVM access
         shell: bash
         run: |
           set -euo pipefail
-          echo "RUNNER_ALLOCATION=PASS"
-          echo "RUNNER_OS=$RUNNER_OS"
-          echo "RUNNER_ARCH=$RUNNER_ARCH"
-          uname -a
-          echo "CPU_COUNT=$(nproc)"
-          echo "MEMORY:"
+          test -c /dev/kvm
+          sudo -n chmod 0666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          echo "KVM_ACCESS=PASS"
+          stat -c 'KVM_MODE=%a KVM_OWNER=%U KVM_GROUP=%G' /dev/kvm
+          echo "RUNNER_CPUS=$(nproc)"
           awk '/MemTotal|MemAvailable/ {print}' /proc/meminfo
-          echo "DISK:"
-          df -h "$GITHUB_WORKSPACE"
 
-      - name: Diagnose and repair ephemeral KVM permissions
+      - name: Install Android 13 emulator components
         shell: bash
         run: |
-          set -u
-          echo "IDENTITY:"
-          id
-          echo "KVM_BEFORE:"
-          ls -l /dev/kvm || true
-          stat -c 'KVM_MODE=%a KVM_OWNER=%U KVM_GROUP=%G' /dev/kvm 2>&1 || true
-          getent group kvm || true
-          if [[ ! -c /dev/kvm ]]; then
-            echo "KVM_DEVICE=MISSING"
-            exit 0
-          fi
-          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
-            echo "KVM_ACCESS_BEFORE=PASS"
-          else
-            echo "KVM_ACCESS_BEFORE=FAIL"
-            if sudo -n true 2>/dev/null; then
-              echo "SUDO_NOPASSWD=PASS"
-              sudo -n chmod 0666 /dev/kvm
-              echo "KVM_CHMOD_EXIT=$?"
-            else
-              echo "SUDO_NOPASSWD=FAIL"
-              echo "KVM_CHMOD=NOT_RUN"
-            fi
-          fi
-          ls -l /dev/kvm || true
-          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
-            echo "KVM_ACCESS_AFTER=PASS"
-          else
-            echo "KVM_ACCESS_AFTER=FAIL"
-          fi
-          echo "ANDROID_HOME=${ANDROID_HOME:-UNSET}"
-          for candidate in /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager /usr/local/lib/android/sdk/cmdline-tools/bin/sdkmanager; do
-            if [[ -x "$candidate" ]]; then
-              echo "SDKMANAGER_PATH=$candidate"
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "platform-tools" \
+            "platforms;android-33" \
+            "build-tools;35.0.0" \
+            "emulator" \
+            "system-images;android-33;default;x86_64"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_SDK_INSTALL=PASS"
+
+      - name: Create and boot clean API 33 AVD
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "no" | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --force --name saf-api33 --package "system-images;android-33;default;x86_64" --device pixel_2
+          "$ANDROID_HOME/emulator/emulator" -avd saf-api33 -port 5554 \
+            -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
+            -gpu swiftshader_indirect -accel on -cores 4 -memory 4096 \
+            > "$RUNNER_TEMP/saf-emulator.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/saf-emulator.pid"
+          adb start-server
+          adb wait-for-device
+          ready=0
+          for i in $(seq 1 180); do
+            boot="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            unlocked="$(adb shell cmd user is-user-unlocked 0 2>/dev/null | tr -d '\r' || true)"
+            if [[ "$boot" == "1" && "$unlocked" == "true" ]]; then
+              ready=1
               break
             fi
+            sleep 3
           done
-          if [[ -x /usr/local/lib/android/sdk/emulator/emulator ]]; then
-            echo "ANDROID_EMULATOR=PRESENT"
-            /usr/local/lib/android/sdk/emulator/emulator -accel-check || true
-          else
-            echo "ANDROID_EMULATOR=NOT_PREINSTALLED"
+          test "$ready" -eq 1 || { tail -n 120 "$RUNNER_TEMP/saf-emulator.log"; exit 1; }
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "33"
+          adb shell dumpsys user | grep -q "RUNNING_UNLOCKED"
+          echo "ANDROID_API=33"
+          echo "ANDROID_USER=RUNNING_UNLOCKED"
+          adb shell pm list packages | grep -i documentsui
+          echo "ANDROID_AVD_BOOT=PASS"
+
+      - name: Build independent SAF-only control application
+        shell: bash
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
+          mkdir -p "$RUNNER_TEMP/saf-src/com/example/safcontrol" "$RUNNER_TEMP/saf-classes" "$RUNNER_TEMP/saf-dex"
+          cat > "$RUNNER_TEMP/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.safcontrol">
+            <application android:label="SAF Control" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+          cat > "$RUNNER_TEMP/saf-src/com/example/safcontrol/MainActivity.java" <<'JAVA'
+          package com.example.safcontrol;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.DocumentsContract;
+          import android.util.Log;
+          import android.widget.TextView;
+          import java.io.InputStream;
+          import java.security.MessageDigest;
+          public final class MainActivity extends Activity {
+            private static final String TAG = "SAF_CONTROL";
+            private static final int REQUEST_OPEN = 41;
+            private TextView view;
+            @Override public void onCreate(Bundle state) {
+              super.onCreate(state);
+              view = new TextView(this);
+              view.setText("SAF CONTROL: opening Android document picker");
+              view.setTextSize(18);
+              setContentView(view);
+              Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+              intent.addCategory(Intent.CATEGORY_OPENABLE);
+              intent.setType("text/csv");
+              Uri initial = DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents", "primary:Download");
+              intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial);
+              Log.i(TAG, "PICKER_REQUEST=ACTION_OPEN_DOCUMENT");
+              startActivityForResult(intent, REQUEST_OPEN);
+            }
+            @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+              super.onActivityResult(requestCode, resultCode, data);
+              if (requestCode != REQUEST_OPEN) return;
+              if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                Log.e(TAG, "SAF_RESULT=NO_SELECTION");
+                view.setText("SAF CONTROL: no file selected");
+                return;
+              }
+              Uri uri = data.getData();
+              try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IllegalStateException("ContentResolver returned null stream");
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                byte[] buffer = new byte[8192];
+                long count = 0;
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                  digest.update(buffer, 0, n);
+                  count += n;
+                }
+                StringBuilder hex = new StringBuilder();
+                for (byte b : digest.digest()) hex.append(String.format("%02x", b & 255));
+                Log.i(TAG, "SAF_URI_SCHEME=" + uri.getScheme());
+                Log.i(TAG, "SAF_READ_BYTES=" + count);
+                Log.i(TAG, "SAF_SHA256=" + hex);
+                Log.i(TAG, "SAF_RESULT=PASS");
+                view.setText("SAF PASS\nbytes=" + count + "\nsha256=" + hex);
+              } catch (Exception e) {
+                Log.e(TAG, "SAF_RESULT=FAIL:" + e.getClass().getSimpleName(), e);
+                view.setText("SAF FAIL: " + e.getClass().getSimpleName());
+              }
+            }
+          }
+          JAVA
+          javac -source 8 -target 8 -bootclasspath "$ANDROID_JAR" \
+            -d "$RUNNER_TEMP/saf-classes" "$RUNNER_TEMP/saf-src/com/example/safcontrol/MainActivity.java"
+          "$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$RUNNER_TEMP/saf-dex" \
+            "$RUNNER_TEMP/saf-classes/com/example/safcontrol/MainActivity.class"
+          "$BT/aapt" package -f -M "$RUNNER_TEMP/AndroidManifest.xml" -I "$ANDROID_JAR" \
+            -F "$RUNNER_TEMP/saf-unsigned.apk"
+          (cd "$RUNNER_TEMP/saf-dex" && zip -q "$RUNNER_TEMP/saf-unsigned.apk" classes.dex)
+          "$BT/zipalign" -f 4 "$RUNNER_TEMP/saf-unsigned.apk" "$RUNNER_TEMP/saf-aligned.apk"
+          keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/saf-control.jks" \
+            -storepass safcontrol -keypass safcontrol -alias safcontrol \
+            -dname "CN=SAF Control" -keyalg RSA -keysize 2048 -validity 2
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/saf-control.jks" \
+            --ks-pass pass:safcontrol --key-pass pass:safcontrol \
+            --out "$RUNNER_TEMP/saf-control.apk" "$RUNNER_TEMP/saf-aligned.apk"
+          echo "SAF_CONTROL_APP_BUILD=PASS"
+
+      - name: Create known local fixture and install control app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/saf-fixture.csv" <<'CSV'
+          id,url
+          1,https://example.invalid/a
+          1,https://example.invalid/a
+          2,https://example.invalid/b
+          CSV
+          EXPECTED_SHA="$(sha256sum "$RUNNER_TEMP/saf-fixture.csv" | awk '{print $1}')"
+          EXPECTED_BYTES="$(wc -c < "$RUNNER_TEMP/saf-fixture.csv" | tr -d ' ')"
+          adb shell mkdir -p /sdcard/Download
+          adb push "$RUNNER_TEMP/saf-fixture.csv" /sdcard/Download/saf-fixture.csv
+          adb shell ls -l /sdcard/Download/saf-fixture.csv
+          adb install "$RUNNER_TEMP/saf-control.apk"
+          adb logcat -c
+          adb shell am start -n com.example.safcontrol/.MainActivity
+          echo "EXPECTED_FIXTURE_SHA256=$EXPECTED_SHA" >> "$GITHUB_ENV"
+          echo "EXPECTED_FIXTURE_BYTES=$EXPECTED_BYTES" >> "$GITHUB_ENV"
+          echo "EXPECTED_FIXTURE_ROWS=3"
+          echo "EXPECTED_FIXTURE_UNIQUE=2"
+          echo "EXPECTED_FIXTURE_DUPLICATES=1"
+          echo "CONTROL_APP_INSTALL=PASS"
+
+      - name: Select fixture through standard Android DocumentsUI and verify app-read bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          picker_xml="$RUNNER_TEMP/picker.xml"
+          selected=0
+          for i in $(seq 1 90); do
+            adb shell uiautomator dump /sdcard/picker.xml >/dev/null 2>&1 || true
+            adb shell cat /sdcard/picker.xml 2>/dev/null | tr -d '\r' > "$picker_xml" || true
+            if python3 - "$picker_xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          p=sys.argv[1]
+          try: root=ET.parse(p).getroot()
+          except Exception: raise SystemExit(1)
+          for n in root.iter("node"):
+              if n.attrib.get("text")=="saf-fixture.csv" or n.attrib.get("content-desc")=="saf-fixture.csv":
+                  b=n.attrib.get("bounds","")
+                  import re
+                  m=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",b)
+                  if m:
+                      x1,y1,x2,y2=map(int,m.groups())
+                      print((x1+x2)//2,(y1+y2)//2)
+                      raise SystemExit(0)
+          raise SystemExit(1)
+          PY
+            then
+              coords="$(python3 - "$picker_xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET, re
+          root=ET.parse(sys.argv[1]).getroot()
+          for n in root.iter("node"):
+              if n.attrib.get("text")=="saf-fixture.csv" or n.attrib.get("content-desc")=="saf-fixture.csv":
+                  m=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",n.attrib.get("bounds",""))
+                  if m:
+                      x1,y1,x2,y2=map(int,m.groups()); print((x1+x2)//2,(y1+y2)//2); break
+          PY
+              )"
+              read -r x y <<< "$coords"
+              adb shell input tap "$x" "$y"
+              selected=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$selected" -ne 1 ]]; then
+            echo "SAF_PICKER_FILE_NOT_FOUND"
+            head -c 12000 "$picker_xml" || true
+            exit 1
           fi
-          echo "KVM_DIAGNOSTIC_COMPLETE=1"
+          result=0
+          for i in $(seq 1 30); do
+            logs="$(adb logcat -d -s SAF_CONTROL:I SAF_CONTROL:E 2>/dev/null || true)"
+            if grep -q "SAF_RESULT=PASS" <<< "$logs"; then result=1; break; fi
+            if grep -q "SAF_RESULT=FAIL" <<< "$logs"; then echo "$logs"; exit 1; fi
+            sleep 1
+          done
+          echo "$logs"
+          [[ "$result" -eq 1 ]]
+          ACTUAL_SHA="$(sed -n 's/.*SAF_SHA256=//p' <<< "$logs" | tail -n 1)"
+          ACTUAL_BYTES="$(sed -n 's/.*SAF_READ_BYTES=//p' <<< "$logs" | tail -n 1)"
+          ACTUAL_SCHEME="$(sed -n 's/.*SAF_URI_SCHEME=//p' <<< "$logs" | tail -n 1)"
+          [[ "$ACTUAL_SHA" == "$EXPECTED_FIXTURE_SHA256" ]]
+          [[ "$ACTUAL_BYTES" == "$EXPECTED_FIXTURE_BYTES" ]]
+          [[ "$ACTUAL_SCHEME" == "content" ]]
+          echo "SAF_PICKER_SELECTION=PASS"
+          echo "SAF_CONTENT_RESOLVER_READ=PASS"
+          echo "SAF_READ_SHA256_MATCH=PASS"
+          echo "SAF_READ_BYTES_MATCH=PASS"
