@@ -58,8 +58,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user-home"
+          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
+          echo "AVD_HOME=$ANDROID_AVD_HOME"
+          echo "ANDROID_USER_HOME=$ANDROID_USER_HOME"
           echo "no" | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
-            --force --name saf-api33 --package "system-images;android-33;default;x86_64" --device pixel_2
+            --force --name saf-api33 --package "system-images;android-33;default;x86_64" \
+            --device pixel_2 --path "$ANDROID_AVD_HOME/saf-api33.avd"
+          echo "AVD_REGISTRY:"
+          ls -la "$ANDROID_AVD_HOME"
+          test -s "$ANDROID_AVD_HOME/saf-api33.ini"
+          cat "$ANDROID_AVD_HOME/saf-api33.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds
           "$ANDROID_HOME/emulator/emulator" -avd saf-api33 -port 5554 \
             -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect -accel on -cores 4 -memory 4096 -verbose \
